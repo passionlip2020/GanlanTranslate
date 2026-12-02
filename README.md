@@ -1,6 +1,6 @@
 <div align="center">
 
-# 甘岚翻译 · Ganlan Translate（Lip 社区二次开发分支）
+# 甘岚翻译 · Ganlan Translate（社区二次开发分支）
 
 **为 VRChat 而生的实时语音与空间截屏翻译**
 
