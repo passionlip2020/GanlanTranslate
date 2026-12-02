@@ -1,6 +1,6 @@
 """主程序 → SteamVR 附属程序（vr_overlay/）的数据推送。
 
-只在 config.DISPLAY_MODE == "vr" 时发送。走本机 UDP（127.0.0.1:VR_OVERLAY_UDP_PORT），
+VR_OVERLAY_ENABLED 开启时走本机 UDP（127.0.0.1:VR_OVERLAY_UDP_PORT），
 内容变了立刻发，没变也每秒发一次心跳，附属程序晚启动也能马上拿到最新状态。
 
 反方向（附属程序改设置、启停模式）走 Flask 的 HTTP 接口，见 ui/app.py 的 /api/vr/*。
@@ -45,19 +45,36 @@ def overlay_status() -> dict:
 
 
 def _encode(payload: dict) -> bytes:
-    data = json.dumps(payload, ensure_ascii=False, separators=(',', ':')).encode('utf-8')
+    def encode(value):
+        return json.dumps(value, ensure_ascii=False, separators=(',', ':')).encode('utf-8')
+
+    data = encode(payload)
     if len(data) <= MAX_DATAGRAM:
         return data
     # 太大就逐步砍掉旧内容（UDP 单包上限）
     trimmed = dict(payload)
-    for key, sub in (('screen', 'items'), ('others', 'lines')):
-        part = dict(trimmed.get(key) or {})
-        items = list(part.get(sub) or [])
-        while items and len(data) > MAX_DATAGRAM:
-            items = items[:-1] if key == 'screen' else items[1:]
-            part[sub] = items
-            trimmed[key] = part
-            data = json.dumps(trimmed, ensure_ascii=False, separators=(',', ':')).encode('utf-8')
+    others = dict(trimmed.get('others') or {})
+    history = list(others.get('lines') or [])
+    while history and len(data) > MAX_DATAGRAM:
+        history = history[1:]
+        others['lines'] = history
+        trimmed['others'] = others
+        data = encode(trimmed)
+    if len(data) <= MAX_DATAGRAM:
+        return data
+    own = dict(trimmed.get('self') or {})
+    for key in ('original', 'translated', 'reverse_translated'):
+        own.pop(key, None)
+    trimmed['self'] = own
+    data = encode(trimmed)
+    if len(data) <= MAX_DATAGRAM:
+        return data
+    if own.get('pending'):
+        # The receiver fetches this exact version before enabling its buttons.
+        own.update(pending='', pending_correction={}, pending_http=True)
+    if own.get('dictation_preview'):
+        own.update(dictation_preview='', dictation_preview_http=True)
+    data = encode(trimmed)
     return data
 
 
@@ -81,7 +98,7 @@ class VRBridge:
         last_data = b''
         last_sent = 0.0
         while not self._stop.wait(SEND_INTERVAL):
-            if str(getattr(config, 'DISPLAY_MODE', 'desktop')) != 'vr':
+            if not bool(getattr(config, 'VR_OVERLAY_ENABLED', True)):
                 last_data = b''
                 continue
             try:

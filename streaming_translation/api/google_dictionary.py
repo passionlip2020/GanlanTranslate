@@ -1,6 +1,7 @@
 import asyncio
 import urllib.parse
 import json
+import threading
 from typing import Optional
 
 from .base import BaseTranslationAPI
@@ -41,6 +42,7 @@ class GoogleDictionaryAPI(BaseTranslationAPI):
         return aliases.get(key, str(target_language).strip())
 
     def __init__(self, max_retries: int = 3, proxy_url: Optional[str] = None):
+        self._lock = threading.Lock()
         self.max_retries = max_retries
         self._explicit_proxy_url = proxy_url
         self.proxy_url = proxy_url if proxy_url is not None else refresh_system_proxy()
@@ -157,23 +159,24 @@ class GoogleDictionaryAPI(BaseTranslationAPI):
                 except Exception:
                     pass
 
-        if self._loop is None or self._loop.is_closed():
-            self._loop = asyncio.new_event_loop()
-        return self._loop.run_until_complete(
-            self._translate_async(text, source_language, target_language)
-        )
+        with self._lock:
+            if self._loop is None or self._loop.is_closed():
+                self._loop = asyncio.new_event_loop()
+            return self._loop.run_until_complete(
+                self._translate_async(text, source_language, target_language)
+            )
+
+    def close_sync(self):
+        with self._lock:
+            if self._loop and not self._loop.is_closed():
+                try:
+                    self._loop.run_until_complete(self.close())
+                finally:
+                    self._loop.close()
+                    self._loop = None
 
     def __del__(self):
         try:
-            if self._loop and not self._loop.is_closed() and not self._loop.is_running():
-                try:
-                    self._loop.run_until_complete(self.close())
-                except Exception:
-                    pass
-                try:
-                    self._loop.close()
-                except Exception:
-                    pass
-                self._loop = None
+            self.close_sync()
         except Exception:
             pass

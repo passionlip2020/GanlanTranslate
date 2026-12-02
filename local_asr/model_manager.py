@@ -1,15 +1,19 @@
 from __future__ import annotations
 
 import logging
+import ctypes
+import hashlib
 import os
 import shutil
 import sys
 from pathlib import Path
+from threading import Lock, Thread
 from typing import Optional
 from urllib.request import Request, urlopen
 
 from . import LOCAL_ASR_DISPLAY_NAMES, get_engine_runtime_issues
 from proxy_detector import refresh_system_proxy_env
+from resource_path import get_persistent_data_path, get_user_data_path
 
 logger = logging.getLogger(__name__)
 
@@ -19,6 +23,12 @@ VENDOR_DIR = PACKAGE_DIR / "vendor"
 
 # Qwen3 GGUF 解码依赖的 llama.cpp Vulkan 运行时（Windows DLL / Linux .so），与权重一并放用户可写目录
 QWEN_LLAMA_VULKAN_BIN_DIR_NAME = "qwen_llama_vulkan_bin"
+_llama_probe_lock = Lock()
+_verified_llama_bins: dict[Path, list] = {}
+_download_lock = Lock()
+_silero_download_lock = Lock()
+_download_state = {"running": False, "engine": None, "phase": None, "percent": None, "error": None}
+_download_errors: dict[str, str] = {}
 
 
 def _qwen_llama_vulkan_user_bin() -> Path:
@@ -29,12 +39,19 @@ def _qwen_llama_vulkan_vendor_bin() -> Path:
     return VENDOR_DIR / "qwen_asr_gguf" / "inference" / "bin"
 
 
+def qwen_llama_bundle_dir() -> Path:
+    return PACKAGE_DIR / "models" / QWEN_LLAMA_VULKAN_BIN_DIR_NAME
+
+
 def _llama_vulkan_bin_has_core_dlls(path: Path) -> bool:
     if not path.is_dir():
         return False
     if sys.platform == "win32":
         # Windows: ggml CPU backend depends on OpenMP runtime in this folder.
-        names = ("llama.dll", "ggml.dll", "ggml-base.dll", "libomp140.x86_64.dll")
+        names = ("llama.dll", "ggml.dll", "ggml-base.dll", "libomp140.x86_64.dll",
+                 "ggml-vulkan.dll", "ggml-cpu-x64.dll")
+    elif sys.platform == "darwin":
+        names = ("libllama.dylib", "libggml.dylib", "libggml-base.dylib")
     else:
         # Linux: OpenMP runtime (libgomp/libomp) is expected from system packages.
         # We only require llama/ggml core .so files here for readiness checks.
@@ -42,29 +59,63 @@ def _llama_vulkan_bin_has_core_dlls(path: Path) -> bool:
     return all((path / n).is_file() for n in names)
 
 
-def _qwen3_llama_bin_dir() -> Path:
-    """解析实际含可用 Vulkan 运行时的目录；优先用户数据，其次兼容旧 vendor/bin。"""
-    user = _qwen_llama_vulkan_user_bin()
-    if _llama_vulkan_bin_has_core_dlls(user):
-        return user
-    vendor = _qwen_llama_vulkan_vendor_bin()
-    if _llama_vulkan_bin_has_core_dlls(vendor):
-        return vendor
-    return user
+def _probe_llama_bin(path: Path) -> bool:
+    if not _llama_vulkan_bin_has_core_dlls(path):
+        return False
+    with _llama_probe_lock:
+        if path in _verified_llama_bins:
+            return True
+        try:
+            libraries = []
+            if sys.platform == "win32":
+                with os.add_dll_directory(str(path)):
+                    for name in ("llama.dll", "ggml-vulkan.dll", "ggml-cpu-x64.dll"):
+                        libraries.append(ctypes.CDLL(str(path / name)))
+                    libraries[0].llama_model_default_params
+            else:
+                suffix = "dylib" if sys.platform == "darwin" else "so"
+                libraries.append(ctypes.CDLL(str(path / f"libllama.{suffix}")))
+                libraries[0].llama_model_default_params
+        except (OSError, AttributeError):
+            logger.debug("Cannot load llama.cpp runtime from %s", path, exc_info=True)
+            return False
+        # ggml registers process-wide C++ handlers. Keep the DLLs loaded.
+        _verified_llama_bins[path] = libraries
+        return True
 
 
-def prepare_qwen_llama_runtime_env() -> None:
+def qwen_llama_runtime_dir() -> Path | None:
+    cached_bins = (root / QWEN_LLAMA_VULKAN_BIN_DIR_NAME for root in _model_roots())
+    for path in (qwen_llama_bundle_dir(), *cached_bins, _qwen_llama_vulkan_vendor_bin()):
+        if _probe_llama_bin(path.resolve()):
+            return path.resolve()
+    return None
+
+
+def prepare_qwen_llama_runtime_env() -> Path | None:
     """供 llama.py 通过 GANLAN_QWEN_LLAMA_BIN 加载与 exe 同目录下的 Vulkan DLL（先于 import llama 调用）。"""
-    os.environ["GANLAN_QWEN_LLAMA_BIN"] = str(_qwen_llama_vulkan_user_bin().resolve())
+    path = qwen_llama_runtime_dir()
+    if path is None:
+        os.environ.pop("GANLAN_QWEN_LLAMA_BIN", None)
+    else:
+        os.environ["GANLAN_QWEN_LLAMA_BIN"] = str(path)
+    return path
 
 
 def _default_models_dir() -> Path:
-    from resource_path import get_user_data_path
-
-    return Path(get_user_data_path("local_asr_models"))
+    get_path = get_persistent_data_path if getattr(sys, "frozen", False) else get_user_data_path
+    return Path(get_path("local_asr_models"))
 
 
 MODELS_DIR = _default_models_dir()
+
+
+def _model_roots() -> tuple[Path, ...]:
+    return tuple(dict.fromkeys((
+        MODELS_DIR,
+        Path(get_user_data_path("local_asr_models")),
+        Path(get_persistent_data_path("local_asr_models")),
+    )))
 
 # 单文件运行时 VENDOR_DIR 在 _MEIPASS 下，仅用于读取打包自带的只读副本；可写 vendor 代码见 _qwen_vendor_package_dir()
 SENSEVOICE_ONNX_DIR_NAME = "sensevoice-onnx"
@@ -99,7 +150,8 @@ LLAMA_CPP_DLL_URL_TEMPLATE = (
     "https://github.com/ggml-org/llama.cpp/releases/download/{tag}/"
     "llama-{tag}-bin-win-vulkan-x64.zip"
 )
-LLAMA_CPP_LATEST_API = "https://api.github.com/repos/ggml-org/llama.cpp/releases/latest"
+LLAMA_CPP_TAG = "b8391"
+LLAMA_CPP_ZIP_SHA256 = "6994fc2f2122de0cd5b404124969084c326bf5dc80ca0808340bb5bd988bfe6f"
 
 SILERO_VAD_DIR_NAME = "silero_vad"
 SILERO_VAD_ONNX_NAME = "silero_vad_16k_op15.onnx"
@@ -143,6 +195,10 @@ def _qwen_vendor_package_dir() -> Path:
     bundle = VENDOR_DIR / "qwen_asr_gguf"
     if bundle.is_dir() and _qwen_vendor_files_complete(bundle):
         return bundle
+    for root in _model_roots():
+        cached = root / "vendor" / "qwen_asr_gguf"
+        if _qwen_vendor_files_complete(cached):
+            return cached
     return MODELS_DIR / "vendor" / "qwen_asr_gguf"
 
 
@@ -173,21 +229,23 @@ def _silero_onnx_bundle_path() -> Path:
 
 def _silero_onnx_user_path() -> Path:
     if getattr(sys, "frozen", False):
-        from resource_path import get_user_data_path
-
-        return Path(get_user_data_path(os.path.join("local_asr", "models", SILERO_VAD_DIR_NAME, SILERO_VAD_ONNX_NAME)))
+        return MODELS_DIR / SILERO_VAD_DIR_NAME / SILERO_VAD_ONNX_NAME
     return PACKAGE_DIR / "models" / SILERO_VAD_DIR_NAME / SILERO_VAD_ONNX_NAME
+
+
+def _silero_paths():
+    relative = Path(SILERO_VAD_DIR_NAME) / SILERO_VAD_ONNX_NAME
+    return (
+        _silero_onnx_bundle_path(),
+        _silero_onnx_user_path(),
+        *(root / relative for root in _model_roots()),
+        Path(get_user_data_path("local_asr/models")) / relative,
+    )
 
 
 def silero_onnx_path() -> Path:
     """Bundled ONNX (PyInstaller) first, else user cache under MODELS_DIR."""
-    bundle = _silero_onnx_bundle_path()
-    if bundle.is_file():
-        return bundle
-    user = _silero_onnx_user_path()
-    if user.is_file():
-        return user
-    return user
+    return next((path for path in _silero_paths() if path.is_file()), _silero_onnx_user_path())
 
 
 def _sensevoice_onnx_bundle_dir() -> Path:
@@ -207,54 +265,55 @@ def sensevoice_onnx_model_dir() -> Path | None:
     bundle = _sensevoice_onnx_bundle_dir()
     if _sensevoice_onnx_ready(bundle):
         return bundle
-    user = _sensevoice_onnx_user_dir()
-    if _sensevoice_onnx_ready(user):
-        return user
+    for root in _model_roots():
+        cached = root / SENSEVOICE_ONNX_DIR_NAME
+        if _sensevoice_onnx_ready(cached):
+            return cached
     return None
 
 
 def _ensure_llama_cpp_vulkan_to(bin_dir: Path) -> None:
     """若 bin_dir 中缺少 llama/ggml 主库，则从 ggml-org llama.cpp win-vulkan x64 release 解压写入。"""
-    import json
+    from tempfile import TemporaryDirectory
     import zipfile
 
     if sys.platform != "win32":
         logger.info("Skipping llama.cpp Vulkan bundle download on %s", sys.platform)
         return
 
-    required_dlls = ["llama.dll", "ggml.dll", "ggml-base.dll"]
-    runtime_dlls = required_dlls + ["libomp140.x86_64.dll"]
-    if all((bin_dir / filename).is_file() for filename in runtime_dlls):
+    tag_file = bin_dir / "release-tag.txt"
+    if (tag_file.is_file() and tag_file.read_text(encoding="ascii").strip() == LLAMA_CPP_TAG
+            and _probe_llama_bin(bin_dir.resolve())):
         return
 
     bin_dir.mkdir(parents=True, exist_ok=True)
-    try:
-        request = Request(LLAMA_CPP_LATEST_API, headers={"User-Agent": "GanlanTranslate"})
-        with urlopen(request, timeout=15) as response:
-            tag = json.loads(response.read())["tag_name"]
-    except Exception:
-        tag = "b8391"
-    dll_zip = MODELS_DIR / "llama-cpp-vulkan.zip"
-    _download_file(LLAMA_CPP_DLL_URL_TEMPLATE.format(tag=tag), dll_zip, f"llama.cpp Vulkan {tag}")
-    with zipfile.ZipFile(str(dll_zip), "r") as archive:
-        for member in archive.namelist():
-            basename = os.path.basename(member)
-            if basename in required_dlls or (
-                basename.startswith("ggml-") and basename.endswith(".dll")
-            ) or (
-                basename.startswith("libomp") and basename.endswith(".dll")
-            ):
-                with archive.open(member) as src, open(bin_dir / basename, "wb") as dst:
-                    shutil.copyfileobj(src, dst)
-    dll_zip.unlink(missing_ok=True)
+    with TemporaryDirectory(dir=bin_dir.parent) as work:
+        staging = Path(work)
+        dll_zip = staging / "llama-cpp-vulkan.zip"
+        tag = LLAMA_CPP_TAG
+        _download_file(LLAMA_CPP_DLL_URL_TEMPLATE.format(tag=tag), dll_zip, f"llama.cpp Vulkan {tag}")
+        with dll_zip.open("rb") as src:
+            if hashlib.file_digest(src, "sha256").hexdigest() != LLAMA_CPP_ZIP_SHA256:
+                raise RuntimeError(f"llama.cpp Vulkan {tag}: SHA-256 mismatch")
+        with zipfile.ZipFile(dll_zip) as archive:
+            for member in archive.namelist():
+                basename = os.path.basename(member)
+                if basename in ("llama.dll", "libomp140.x86_64.dll") or (
+                    basename.startswith("ggml") and basename.endswith(".dll")
+                ):
+                    with archive.open(member) as src, (staging / basename).open("wb") as dst:
+                        shutil.copyfileobj(src, dst)
+        if not _llama_vulkan_bin_has_core_dlls(staging):
+            raise RuntimeError(f"llama.cpp Vulkan {tag}: incomplete archive")
+        for dll in staging.glob("*.dll"):
+            dll.replace(bin_dir / dll.name)
+        tag_file.write_text(tag + "\n", encoding="ascii")
     logger.info("llama.cpp Vulkan DLLs extracted to %s", bin_dir)
 
 
 def prefetch_llama_cpp_vulkan_for_pyinstaller_bundle() -> None:
     """将 llama.cpp Vulkan DLL 写入 local_asr/models/qwen_llama_vulkan_bin，供 Qwen3 资源 zip（手动 workflow）或本机缓存。"""
-    apply_cache_env()
-    ensure_vendor_sources("qwen3-asr")
-    _ensure_llama_cpp_vulkan_to(_qwen_llama_vulkan_user_bin())
+    _ensure_llama_cpp_vulkan_to(qwen_llama_bundle_dir())
 
 
 def prefetch_sensevoice_for_pyinstaller_bundle() -> None:
@@ -330,7 +389,7 @@ def _vendor_ready(engine: str) -> bool:
 
 
 def is_silero_cached() -> bool:
-    for path in (_silero_onnx_bundle_path(), _silero_onnx_user_path()):
+    for path in _silero_paths():
         if path.is_file() and path.stat().st_size > 100_000:
             return True
     return False
@@ -348,8 +407,8 @@ def _ms_model_path(org: str, name: str) -> Path:
 
 def get_local_model_path(engine: str) -> str | None:
     if engine == "qwen3-asr":
-        model_dir = MODELS_DIR / QWEN3_ASR_DIR_NAME
-        return str(model_dir) if model_dir.exists() else None
+        model_dir = _qwen3_weights_dir()
+        return str(model_dir) if model_dir else None
     if engine == "sensevoice":
         resolved = sensevoice_onnx_model_dir()
         return str(resolved) if resolved else None
@@ -375,22 +434,19 @@ def get_local_model_path(engine: str) -> str | None:
 
 
 def is_qwen3_asr_ready() -> bool:
-    model_dir = MODELS_DIR / QWEN3_ASR_DIR_NAME
-    if not model_dir.exists():
-        return False
-    for filename in QWEN3_ASR_FILES:
-        if not (model_dir / filename).exists():
-            return False
-    bin_dir = _qwen3_llama_bin_dir()
-    if not bin_dir.exists():
-        return False
-    # Keep platform-specific runtime checks aligned with _llama_vulkan_bin_has_core_dlls().
-    required = ["llama.dll", "ggml.dll", "ggml-base.dll", "libomp140.x86_64.dll"] if sys.platform == "win32" else [
-        "libllama.so",
-        "libggml.so",
-        "libggml-base.so",
-    ]
-    return all((bin_dir / filename).exists() for filename in required)
+    return _qwen3_weights_ready() and qwen_llama_runtime_dir() is not None
+
+
+def _qwen3_weights_ready() -> bool:
+    return _qwen3_weights_dir() is not None
+
+
+def _qwen3_weights_dir() -> Path | None:
+    for root in _model_roots():
+        model_dir = root / QWEN3_ASR_DIR_NAME
+        if all((model_dir / filename).is_file() for filename in QWEN3_ASR_FILES):
+            return model_dir
+    return None
 
 
 def is_asr_models_ready(engine: str) -> bool:
@@ -453,16 +509,17 @@ def get_missing_models(engine: str) -> list[dict]:
 
 def download_silero() -> None:
     apply_cache_env()
-    if is_silero_cached():
-        logger.info("Silero VAD ONNX already present")
-        return
-    dest = _silero_onnx_user_path()
-    logger.info("Downloading Silero VAD (ONNX)...")
-    _download_file(SILERO_VAD_ONNX_URL, dest, "Silero VAD (ONNX)")
-    logger.info("Silero VAD downloaded to %s", dest)
+    with _silero_download_lock:
+        if is_silero_cached():
+            logger.info("Silero VAD ONNX already present")
+            return
+        dest = _silero_onnx_user_path()
+        logger.info("Downloading Silero VAD (ONNX)...")
+        _download_file(SILERO_VAD_ONNX_URL, dest, "Silero VAD (ONNX)")
+        logger.info("Silero VAD downloaded to %s", dest)
 
 
-def _download_file(url: str, dest: Path, desc: str = "", timeout: int = 30) -> None:
+def _download_file(url: str, dest: Path, desc: str = "", timeout: int = 30, progress=None) -> None:
     """下载文件到 dest，带超时与镜像回退。
 
     直连 GitHub 在国内常超时，失败后自动尝试 gh-proxy.com 镜像。
@@ -482,11 +539,16 @@ def _download_file(url: str, dest: Path, desc: str = "", timeout: int = 30) -> N
             request = Request(candidate, headers={"User-Agent": "GanlanTranslate"})
             tmp = dest.with_suffix(dest.suffix + ".tmp")
             with urlopen(request, timeout=timeout) as response, open(tmp, "wb") as fh:
+                total = int(response.headers.get("Content-Length") or 0)
+                done = 0
                 while True:
                     chunk = response.read(65536)
                     if not chunk:
                         break
                     fh.write(chunk)
+                    done += len(chunk)
+                    if progress and total:
+                        progress(min(99, done * 100 // total))
             os.replace(tmp, dest)
             logger.info("Downloaded %s to %s", desc or url, dest)
             return
@@ -503,7 +565,7 @@ def _download_file(url: str, dest: Path, desc: str = "", timeout: int = 30) -> N
     raise RuntimeError(f"下载失败: {desc or url}: {last_err}")
 
 
-def download_qwen3_asr() -> None:
+def download_qwen3_asr(progress=None) -> None:
     apply_cache_env()
     ensure_vendor_sources("qwen3-asr")
 
@@ -511,44 +573,46 @@ def download_qwen3_asr() -> None:
 
     model_dir = MODELS_DIR / QWEN3_ASR_DIR_NAME
     model_dir.mkdir(parents=True, exist_ok=True)
-    bin_dir = _qwen_llama_vulkan_user_bin()
-    bin_dir.mkdir(parents=True, exist_ok=True)
-
-    if any(not (model_dir / filename).exists() for filename in QWEN3_ASR_FILES):
+    if not _qwen3_weights_ready():
         zip_path = MODELS_DIR / "qwen3-asr-1.7b-gguf.zip"
-        _download_file(QWEN3_ASR_MODEL_URL, zip_path, "Qwen3-ASR model")
+        _download_file(QWEN3_ASR_MODEL_URL, zip_path, "Qwen3-ASR model", progress=progress)
         with zipfile.ZipFile(str(zip_path), "r") as archive:
             for member in archive.namelist():
                 basename = os.path.basename(member)
                 if basename and basename in QWEN3_ASR_FILES:
-                    with archive.open(member) as src, open(model_dir / basename, "wb") as dst:
+                    dest = model_dir / basename
+                    temporary = dest.with_suffix(dest.suffix + ".tmp")
+                    with archive.open(member) as src, temporary.open("wb") as dst:
                         shutil.copyfileobj(src, dst)
+                    temporary.replace(dest)
+        if not _qwen3_weights_ready():
+            raise RuntimeError("Qwen3-ASR archive is missing model weights")
         zip_path.unlink(missing_ok=True)
 
-    if sys.platform == "win32":
-        _ensure_llama_cpp_vulkan_to(bin_dir)
-    else:
-        # Linux runtime still expects system OpenMP libraries (e.g. libgomp/libomp).
-        required_so = ["libllama.so", "libggml.so", "libggml-base.so"]
-        if any(not (bin_dir / filename).exists() for filename in required_so):
-            logger.warning(
-                "Qwen3 llama.cpp Linux .so not auto-downloaded; place them under %s or use system libs",
-                bin_dir,
-            )
+    if sys.platform == "win32" and qwen_llama_runtime_dir() is None:
+        _ensure_llama_cpp_vulkan_to(_qwen_llama_vulkan_user_bin())
+    if qwen_llama_runtime_dir() is None:
+        raise RuntimeError("Cannot load the Qwen3-ASR llama.cpp Vulkan runtime")
 
 
-def download_asr(engine: str) -> None:
+def download_asr(engine: str, progress=None) -> None:
     apply_cache_env()
     ensure_vendor_sources(engine)
 
     if engine == "qwen3-asr":
-        download_qwen3_asr()
+        download_qwen3_asr(progress)
         return
     if engine == "sensevoice":
         if sensevoice_onnx_model_dir() is not None:
             logger.info("SenseVoice ONNX already available (bundled or cached)")
             return
         from huggingface_hub import snapshot_download
+        from tqdm.auto import tqdm
+
+        class ModelDownloadProgress(tqdm):
+            def display(self, *args, **kwargs):
+                if progress and self.total:
+                    progress(min(99, self.n * 100 // self.total))
 
         dest = _sensevoice_onnx_user_dir()
         dest.mkdir(parents=True, exist_ok=True)
@@ -557,6 +621,8 @@ def download_asr(engine: str) -> None:
             repo_id=SENSEVOICE_ONNX_REPO,
             local_dir=str(dest),
             allow_patterns=list(SENSEVOICE_ONNX_FILES),
+            tqdm_class=ModelDownloadProgress,
+            token=False,
         )
         return
 
@@ -571,13 +637,59 @@ def prepare_engine(engine: str) -> None:
         download_asr(engine)
 
 
+def get_download_status() -> dict:
+    with _download_lock:
+        return {**_download_state, "errors": dict(_download_errors)}
+
+
+def _download_worker(engine: str) -> None:
+    def update(**changes):
+        with _download_lock:
+            _download_state.update(changes)
+
+    try:
+        if not is_silero_cached():
+            update(phase="vad")
+            download_silero()
+        update(phase="weights")
+        download_asr(engine, lambda percent: update(percent=percent))
+        if not is_asr_cached(engine):
+            raise RuntimeError("Local ASR resources or runtime are incomplete")
+        update(running=False, phase="complete", percent=100)
+    except Exception as exc:
+        from log_tools import redact
+
+        error = redact(str(exc))
+        with _download_lock:
+            _download_errors[engine] = error
+            _download_state.update(running=False, phase="error", error=error)
+
+
+def start_model_download(engine: str) -> bool:
+    if engine not in LOCAL_ASR_DISPLAY_NAMES:
+        raise ValueError("Unknown local ASR engine")
+    with _download_lock:
+        if _download_state["running"]:
+            return False
+        _download_errors.pop(engine, None)
+        _download_state.update(running=True, engine=engine, phase="preparing", percent=None, error=None)
+        try:
+            Thread(target=_download_worker, args=(engine,), daemon=True, name="local-asr-download").start()
+        except BaseException:
+            _download_state.update(running=False, phase=None)
+            raise
+    return True
+
+
 def get_engine_status(engine: str) -> dict:
+    runtime_issues = get_engine_runtime_issues(engine)
     return {
         "engine": engine,
         "display_name": LOCAL_ASR_DISPLAY_NAMES.get(engine, engine),
-        "runtime_issues": get_engine_runtime_issues(engine),
+        "runtime_issues": runtime_issues,
+        "runtime_available": not runtime_issues,
         "vendor_ready": _vendor_ready(engine),
-        "model_cached": bool(get_local_model_path(engine)) if engine != "qwen3-asr" else is_qwen3_asr_ready(),
+        "model_cached": bool(get_local_model_path(engine)) if engine != "qwen3-asr" else _qwen3_weights_ready(),
         "ready": is_asr_cached(engine),
         "missing": get_missing_models(engine),
     }

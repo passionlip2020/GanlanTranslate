@@ -9,6 +9,8 @@ DEFAULT_PANEL_WIDTH = 600
 WINDOW_TITLE_BAR_HEIGHT = 32
 PANEL_CONTENT_HEIGHT_TWO_LINES = 150
 PANEL_CONTENT_HEIGHT_THREE_LINES = 175
+PANEL_CONTENT_HEIGHT_UNIFIED = 380
+PANEL_CONTENT_HEIGHT_UNIFIED_REVERSE = 412
 QUICK_LANG_BAR_HEIGHT = 27
 
 
@@ -34,19 +36,19 @@ def _parse_optional_int(raw_value):
 def _panel_role_from_url(url):
     try:
         params = parse_qs(urlparse(url).query)
-        raw = str((params.get("role") or ["self"])[0]).strip().lower()
-        if raw in ("others", "screen"):
+        raw = str((params.get("role") or ["unified"])[0]).strip().lower()
+        if raw in {"unified", "self", "others"}:
             return raw
     except Exception:
         pass
-    return "self"
+    return "unified"
 
 
 _PANEL_TITLES = {
-    "zh-CN": ("甘岚翻译", {"self": "自我", "others": "他人", "screen": "屏幕"}),
-    "en": ("Ganlan Translate", {"self": "Me", "others": "Others", "screen": "Screen"}),
-    "ja": ("甘嵐翻訳", {"self": "自分", "others": "他人", "screen": "画面"}),
-    "ko": ("간란 번역", {"self": "나", "others": "다른 사람", "screen": "화면"}),
+    "zh-CN": ("甘岚翻译", {"unified": "悬浮窗", "self": "自我", "others": "他人"}),
+    "en": ("Ganlan Translate", {"unified": "Overlay", "self": "Me", "others": "Others"}),
+    "ja": ("甘嵐翻訳", {"unified": "オーバーレイ", "self": "自分", "others": "他人"}),
+    "ko": ("간란 번역", {"unified": "오버레이", "self": "나", "others": "다른 사람"}),
 }
 
 
@@ -59,7 +61,7 @@ def _panel_window_title(panel_role, url):
     except Exception:
         pass
     app_name, roles = _PANEL_TITLES.get(lang or ui_locale.system_ui_language(), _PANEL_TITLES["en"])
-    return f"{app_name} - {roles.get(panel_role, roles['self'])}"
+    return f"{app_name} - {roles.get(panel_role, roles['unified'])}"
 
 
 def _should_show_quick_lang_bar(url):
@@ -173,17 +175,18 @@ def main(argv=None):
     window_x = _parse_optional_int(args[5]) if len(args) >= 6 else None
     window_y = _parse_optional_int(args[6]) if len(args) >= 7 else None
     panel_role = _panel_role_from_url(url)
-    if panel_role in ("others", "screen"):
+    if panel_role == "others":
         show_reverse_translation = False
     show_quick_lang_bar = _should_show_quick_lang_bar(url)
-    if panel_role == "others":
+    if panel_role == "unified":
+        content_height = PANEL_CONTENT_HEIGHT_UNIFIED_REVERSE if show_reverse_translation else PANEL_CONTENT_HEIGHT_UNIFIED
+    elif panel_role == "others":
         content_height = 220
-    elif panel_role == "screen":
-        content_height = 300
     else:
         content_height = PANEL_CONTENT_HEIGHT_THREE_LINES if show_reverse_translation else PANEL_CONTENT_HEIGHT_TWO_LINES
     if not show_quick_lang_bar:
-        content_height = max(80, content_height - QUICK_LANG_BAR_HEIGHT)
+        reduction = QUICK_LANG_BAR_HEIGHT * (2 if panel_role == "unified" else 1)
+        content_height = max(80, content_height - reduction)
     initial_height = content_height if floating_mode else content_height + WINDOW_TITLE_BAR_HEIGHT
 
     panel_api = PanelApi()

@@ -144,10 +144,10 @@ def test_uninstall_route(monkeypatch, tmp_path):
 
 def test_uninstall_button_on_about_page():
     page = (ROOT / 'ui' / 'templates' / 'index.html').read_text(encoding='utf-8')
-    about = page[page.index('id="page-about"'):page.index('id="page-credits"')]
-    assert 'id="uninstall-btn"' in about and 'openUninstaller()' in about
+    system = page[page.index('id="page-system"'):]
+    assert 'id="uninstall-btn"' in system and 'openUninstaller()' in system
     # 卡片都要在页面的格子里：<section> 要自己关上，不能靠后面的 </div> 顺带关
-    assert about.count('<section') == about.count('</section>')
+    assert system.count('<section') == system.count('</section>')
     i18n = (ROOT / 'ui' / 'static' / 'js' / 'i18n.js').read_text(encoding='utf-8')
     for key in ('about.uninstallTitle', 'about.uninstallHint', 'about.uninstallMissing', 'about.uninstall',
                 'msg.uninstallerOpened', 'msg.uninstallerFailed'):

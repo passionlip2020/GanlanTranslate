@@ -41,6 +41,7 @@ class AppState:
             max_workers=1,
             thread_name_prefix="ganlan-asr-send",
         )
+        self.others_asr_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="ganlan-others-asr")
         self.audio_send_generation: int = 0
         self.stop_event: Optional[asyncio.Event] = None
         self.main_loop: Optional[asyncio.AbstractEventLoop] = None
@@ -50,6 +51,11 @@ class AppState:
         self.recognition_started: bool = False
         self.recognition_instance = None      # SpeechRecognizer | None
         self.recognition_callback = None      # VRChatRecognitionCallback | None
+        self.self_asr_selection = None
+        self.self_asr_credential_id = None
+        self.self_asr_callback = None
+        self.self_asr_control = asyncio.Lock()
+        self.asr_switch_lock = asyncio.Lock()
         self.mute_delay_task = None           # asyncio.Task | None
         self.last_mute_engaged_time: Optional[float] = None  # 上次收到静音消息的时刻（用于快速双击清空）
         self.current_asr_backend: str = config.PREFERRED_ASR_BACKEND
@@ -76,6 +82,8 @@ class AppState:
             "reverse_translated": "",
             "ongoing": False,
         }
+        self.pending_self_draft = None
+        self.last_self_final = self.subtitles_state.copy()
 
         # ---- 翻译他人（进程环回） ----
         self.others_subtitles_state: dict = {
@@ -86,16 +94,24 @@ class AppState:
         self.others_last_speech_audio = None
         self.others_speaker_registry = None
         self.others_recognition_instance = None
+        self.others_asr_selection = None
+        self.others_asr_credential_id = None
+        self.prepare_others_asr = None
+        self.set_others_asr_enabled = None
+        self.others_audio_generation = 0
         self.others_capture_status: str = "idle"
         self.others_capture_pid: Optional[int] = None
 
-        # ---- 三个模式（自我 / 他人 / 屏幕），各自独立启停 ----
+        # ---- 功能开关与热待机 ----
+        self.self_enabled: bool = config.SELF_TRANSLATION_ENABLED
+        self.others_enabled: bool = config.OTHERS_TRANSLATION_ENABLED
+        self.screenshot_enabled: bool = config.SCREENSHOT_TRANSLATION_ENABLED
+        self.self_warm: bool = False
+        self.others_warm: bool = False
+        self.keep_alive_when_all_stopped: bool = False
+        self.mode_toggle_task: Optional[asyncio.Task] = None
         self.mode_tasks: dict = {}   # mode -> asyncio.Task
-        self.mode_status: dict = {"self": "stopped", "others": "stopped", "screen": "stopped"}
-
-        # ---- 屏幕翻译 ----
-        from screen_translation import new_screen_state
-        self.screen_state: dict = new_screen_state()
+        self.mode_status: dict = {"self": "stopped", "others": "stopped"}
 
         # ---- 本地 VAD 发送门控 ----
         self.vad_processor = None  # VADProcessor | None
@@ -109,6 +125,7 @@ class AppState:
         self.vrchat_mic_detail: str = ""    # 检测详情（供 UI 展示）
         self.vrchat_mic_checked_at: Optional[float] = None  # 最近一次检测时间（time.time()）
         self.last_osc_mute_event_at: Optional[float] = None  # 最近一次收到 OSC MuteSelf 推送（time.monotonic()）
+        self.mic_sync_revision = 0
 
     def update_subtitles(
         self,
@@ -116,11 +133,20 @@ class AppState:
         translated: str,
         ongoing: bool,
         reverse_translated: str = "",
+        *,
+        correction: Optional[dict] = None,
     ):
-        self.subtitles_state["original"] = original
-        self.subtitles_state["translated"] = translated
-        self.subtitles_state["reverse_translated"] = reverse_translated
-        self.subtitles_state["ongoing"] = ongoing
+        values = {
+            "original": original,
+            "translated": translated,
+            "reverse_translated": reverse_translated,
+            "ongoing": ongoing,
+        }
+        if correction is not None:
+            values["self_correction"] = correction
+        self.subtitles_state.update(values)
+        if not ongoing:
+            self.last_self_final = values
 
     def append_others_subtitle(
         self,

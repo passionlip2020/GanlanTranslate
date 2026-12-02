@@ -24,7 +24,7 @@ _SECRET_PATTERNS = [
     (re.compile(r'(?i)\b(api[_-]?key|apikey|access[_-]?token|authorization)(["\']?\s*[:=]\s*["\']?)[A-Za-z0-9._\-]{8,}'), r'\1\2***'),
 ]
 
-_KEY_ATTRS = ('DASHSCOPE_API_KEY', 'LLM_API_KEY', 'CUSTOM_API_KEY', 'SCREEN_OCR_API_KEY')
+_KEY_ATTRS = ('DASHSCOPE_API_KEY', 'LLM_API_KEY', 'CUSTOM_API_KEY')
 
 # 发给模型分析的日志最多这么多字（太长又贵又慢）
 LLM_LOG_CHARS = 12000
@@ -154,7 +154,6 @@ _RULES = [
     ('osc', re.compile(r'osc.*(?:未监听|没有在监听|not listening)|udp.*(?:占用|in use)|端口.*占用|'
                        r'address already in use|10048', re.I)),
     ('vrchat', re.compile(r'等待 VRChat\.exe|VRChat\.exe.*(?:未运行|没有运行|not running)|未找到 VRChat', re.I)),
-    ('ocr', re.compile(r'\[Screen\] (?:识别失败|采集失败)', re.I)),
     ('plugin', re.compile(r'\[插件\].*(?:失败|出错)', re.I)),
     ('crash', re.compile(r'Traceback \(most recent call last\)|异常退出|\bException\b|\bError\b:', re.I)),
 ]
@@ -168,7 +167,7 @@ def analyze_rules(lines: List[str], keys_filled: Optional[Dict[str, bool]] = Non
                   needs: Optional[Iterable[str]] = None) -> List[dict]:
     """返回 [{"id", "line"}]，line 是第一条命中的日志（已去掉 Key）。
 
-    keys_filled：网页上哪些 Key 填了（{"asr": bool, "llm": bool, "ocr": bool}），needs 是现在开着的功能用到哪几个。
+    keys_filled：网页上哪些 Key 填了（{"asr": bool, "llm": bool}），needs 是现在开着的功能用到哪几个。
     """
     findings: List[dict] = []
     seen = set()
@@ -186,7 +185,6 @@ def analyze_rules(lines: List[str], keys_filled: Optional[Dict[str, bool]] = Non
         for rule_id, pattern in _RULES:
             if not pattern.search(line):
                 continue
-            # 一行只算一个原因（排在前面的更具体），比如「[Screen] 识别失败: Model not exist」只报模型名不对
             if rule_id in seen:
                 break
             if rule_id == 'vrchat' and attached_after:
@@ -235,13 +233,12 @@ _LANGUAGE_NAMES = {'zh-CN': 'Simplified Chinese', 'en': 'English', 'ja': 'Japane
 
 _SYSTEM_PROMPT = (
     "You are the troubleshooting assistant built into Ganlan Translate (甘岚翻译), a Windows desktop app "
-    "for VRChat. It has three modes: Self (recognises the user's microphone with a cloud speech model and "
+    "for VRChat. It has two service modes: Self (recognises the user's microphone with a cloud speech model and "
     "sends the translation to the VRChat chatbox over OSC 127.0.0.1:9000), Others (captures VRChat.exe "
-    "audio and shows translations in an overlay) and Screen (captures the VRChat window, reads text with a "
-    "vision/OCR model and translates it). API settings are on the Settings > Core page: either Bailian "
+    "audio and shows translations in an overlay). API settings are on the Settings > Core page: either Bailian "
     "mode (one Alibaba Cloud DashScope API key; mainland keys must NOT tick 'International', international "
-    "keys must) or OpenAI-compatible mode (base URL, key and model for speech, translation and image "
-    "recognition separately). Common causes: wrong or missing key (401), wrong model name (404), no balance "
+    "keys must) or OpenAI-compatible mode (base URL, key and model for speech recognition and "
+    "translation separately). Common causes: wrong or missing key (401), wrong model name (404), no balance "
     "or rate limit, proxy/network problems, VRChat OSC turned off, microphone driver formats, VRChat not "
     "running for Others mode.\n"
     "Read the log excerpt, find the real problem(s) and answer in {language}. Be short and practical:\n"

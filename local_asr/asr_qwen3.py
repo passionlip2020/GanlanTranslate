@@ -6,6 +6,7 @@ import sys
 import numpy as np
 
 import config
+from audio_preprocess import normalize_speech_segment
 from .model_manager import (
     MODELS_DIR,
     ensure_vendor_sources,
@@ -171,6 +172,7 @@ class Qwen3ASREngine:
 
         context = self._prompt_context()
 
+        audio = normalize_speech_segment(np.asarray(audio, dtype=np.float32))
         audio_embd, enc_s = self._engine.encoder.encode(audio)
         full_embd = self._engine._build_prompt_embd(
             audio_embd=audio_embd,

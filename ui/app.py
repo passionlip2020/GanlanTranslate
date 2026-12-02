@@ -3,15 +3,24 @@ Web UI for VRChat Translator
 提供配置管理和服务控制的Web界面
 """
 import asyncio
+import base64
+import binascii
+from concurrent.futures import CancelledError as FutureCancelled, TimeoutError as FutureTimeout
+from contextlib import nullcontext
 import ctypes
+import ipaddress
 import json
 import threading
 import time
 import logging
+import math
 from ctypes import wintypes
+from io import BytesIO
 from typing import List, Optional
-from flask import Flask, render_template, jsonify, request
+from urllib.parse import urlsplit
+from flask import Flask, Request, render_template, jsonify, request
 from flask_cors import CORS
+from werkzeug.exceptions import BadRequest, RequestEntityTooLarge
 import sys
 import os
 
@@ -23,6 +32,13 @@ try:
 except Exception:
     pass
 import config
+from spatial_translation import (
+    MAX_IMAGE_BODY_BYTES, MAX_JPEG_BYTES, OCR_PROBE_TEXT, REQUEST_TIMEOUT,
+    SpatialError, SpatialTranslationRuntime, spatial_ocr_provider, spatial_target_language,
+)
+from self_correction import MODES as SELF_CORRECTION_MODES
+from local_translation import model_manager as local_translation_models
+import self_confirm
 from audio_runtime_guard import hold_portaudio
 from text_processor import canonicalize_output_language, sanitize_text_fancy_style
 from udp_port_check import (
@@ -42,8 +58,7 @@ try:
         is_local_asr_build_enabled,
         is_local_asr_ui_enabled,
     )
-    from local_asr.model_manager import download_asr as download_local_asr_model
-    from local_asr.model_manager import download_silero, get_engine_status, is_silero_cached
+    from local_asr.model_manager import get_download_status, get_engine_status, start_model_download
 except ImportError:  # pragma: no cover
     LOCAL_ASR_ENGINES = ()
     LOCAL_ASR_DISPLAY_NAMES = {}
@@ -84,10 +99,23 @@ GITHUB_RELEASES_URL = GITHUB_REPO_URL + '/releases/latest'
 template_folder = get_resource_path('ui/templates')
 static_folder = get_resource_path('ui/static')
 
+_VR_LEXICON_MAX_FILE_SIZE = 32 * 1024 * 1024
+
+
+class _AppRequest(Request):
+    @property
+    def max_content_length(self):
+        if self.path == '/api/vr/lexicon/import':
+            # Leave space for multipart headers and require an independent file limit.
+            return _VR_LEXICON_MAX_FILE_SIZE + 64 * 1024
+        return super().max_content_length
+
+
 app = Flask(__name__, 
             template_folder=template_folder,
             static_folder=static_folder)
-CORS(app)
+app.request_class = _AppRequest
+CORS(app, resources={r'^/(?!api/(?:vr/spatial-translate|spatial-ocr-provider)$).*': {}})
 
 
 @app.after_request
@@ -137,13 +165,6 @@ service_status_lock = threading.Lock()
 service_thread: Optional[threading.Thread] = None
 service_loop: Optional[asyncio.AbstractEventLoop] = None
 stop_event: Optional[asyncio.Event] = None
-local_asr_download_state = {
-    'running': False,
-    'engine': None,
-    'status': '',
-    'error': None,
-}
-local_asr_download_lock = threading.Lock()
 
 
 def _snapshot_service_status() -> dict:
@@ -186,13 +207,16 @@ RUNTIME_CREDENTIAL_FIELDS = {
 }
 
 
-def update_runtime_credentials(api_keys: Optional[dict]) -> None:
+def update_runtime_credentials(api_keys: Optional[dict], *, notify=True) -> None:
     """Update browser-managed credentials in process memory only."""
     if not isinstance(api_keys, dict):
         return
-    for field_name, config_attr in RUNTIME_CREDENTIAL_FIELDS.items():
-        if field_name in api_keys:
-            setattr(config, config_attr, str(api_keys[field_name] or '').strip())
+    with _config_write_lock:
+        for field_name, config_attr in RUNTIME_CREDENTIAL_FIELDS.items():
+            if field_name in api_keys:
+                setattr(config, config_attr, str(api_keys[field_name] or '').strip())
+        if notify:
+            spatial_runtime.invalidate()
 
 
 def _snapshot_runtime_config() -> dict:
@@ -222,8 +246,9 @@ def _get_feature_flags() -> dict:
 
 
 def _local_asr_config_dict() -> dict:
+    _, selected_engine = config.resolve_asr_model(config.selected_asr_models()[0])
     return {
-        'engine': getattr(config, 'LOCAL_ASR_ENGINE', 'sensevoice'),
+        'engine': selected_engine or config.LOCAL_ASR_ENGINE,
         'incremental_asr': getattr(config, 'LOCAL_INCREMENTAL_ASR', True),
         'interim_interval': getattr(config, 'LOCAL_INTERIM_INTERVAL', 2.0),
     }
@@ -237,7 +262,7 @@ def _vad_config_dict() -> dict:
         'min_speech_duration': getattr(config, 'LOCAL_VAD_MIN_SPEECH_DURATION', 1.0),
         'max_speech_duration': getattr(config, 'LOCAL_VAD_MAX_SPEECH_DURATION', 30.0),
         'silence_duration': getattr(config, 'LOCAL_VAD_SILENCE_DURATION', 0.8),
-        'pre_speech_duration': getattr(config, 'LOCAL_VAD_PRE_SPEECH_DURATION', 0.2),
+        'pre_speech_duration': getattr(config, 'LOCAL_VAD_PRE_SPEECH_DURATION', 0.35),
     }
 
 
@@ -359,72 +384,19 @@ def _accelerator_window_warning_payload() -> dict:
 
 
 def _sanitize_preferred_backend(value: Optional[str]) -> str:
-    backend = (value or config.PREFERRED_ASR_BACKEND or 'qwen_audio3').strip() or 'qwen_audio3'
-    # 已下线的后端（如 qwen3-asr-flash-realtime）自动迁移到替代后端
-    backend = getattr(config, 'DEPRECATED_ASR_BACKENDS', {}).get(backend, backend)
-    if backend == 'local' and not is_local_asr_ui_enabled():
-        return config.PREFERRED_ASR_BACKEND
-    return backend
-
-
-def _sanitize_others_asr_backend(value: Optional[str]) -> str:
-    backend = (value or '').strip()
-    if not backend:
-        return ''
-    backend = getattr(config, 'DEPRECATED_ASR_BACKENDS', {}).get(backend, backend)
-    if backend == 'local' and not is_local_asr_ui_enabled():
-        return ''
-    valid = getattr(config, 'VALID_ASR_BACKENDS', None)
-    if valid and backend not in valid:
-        return ''
-    return backend
-
-
-def _update_local_asr_download_state(**changes) -> None:
-    with local_asr_download_lock:
-        local_asr_download_state.update(changes)
-
-
-def _snapshot_local_asr_download_state() -> dict:
-    with local_asr_download_lock:
-        return dict(local_asr_download_state)
-
-
-def _download_local_asr_worker(engine: str) -> None:
-    _update_local_asr_download_state(
-        running=True,
-        engine=engine,
-        status=f'准备下载 {LOCAL_ASR_DISPLAY_NAMES.get(engine, engine)}',
-        error=None,
-    )
-    try:
-        if not is_silero_cached():
-            _update_local_asr_download_state(status='下载 Silero VAD...')
-            download_silero()
-        _update_local_asr_download_state(
-            status=f'下载 {LOCAL_ASR_DISPLAY_NAMES.get(engine, engine)} 模型与运行时...',
-        )
-        download_local_asr_model(engine)
-        _update_local_asr_download_state(
-            running=False,
-            status='下载完成',
-            error=None,
-        )
-    except Exception as e:
-        _update_local_asr_download_state(
-            running=False,
-            status='下载失败',
-            error=str(e),
-        )
+    return config.resolve_asr_model(value or config.PREFERRED_ASR_BACKEND)[0]
 
 
 def get_config_dict():
     """获取当前配置"""
+    self_model, others_model = config.selected_asr_models()
     return {
+        **_toggle_status(config_only=True),
         'features': _get_feature_flags(),
         # 语音识别配置
         'asr': {
-            'preferred_backend': _sanitize_preferred_backend(config.PREFERRED_ASR_BACKEND),
+            'model': self_model,
+            'preferred_backend': config.resolve_asr_model(self_model, international=False)[0],
             'qwen_audio3_model': getattr(
                 config, 'QWEN_AUDIO3_ASR_MODEL', 'qwen-audio-3.1-asr-flash-streaming'
             ),
@@ -434,7 +406,6 @@ def get_config_dict():
         },
         'custom_api': {
             'base_url': getattr(config, 'CUSTOM_API_BASE_URL', ''),
-            'key': getattr(config, 'CUSTOM_API_KEY', ''),
             'model': getattr(config, 'CUSTOM_API_MODEL', ''),
             'target_language': getattr(config, 'CUSTOM_API_TARGET_LANGUAGE', 'ja'),
             'timeout': getattr(config, 'CUSTOM_API_TIMEOUT', 30),
@@ -442,6 +413,7 @@ def get_config_dict():
             'audio_format': getattr(config, 'CUSTOM_API_AUDIO_FORMAT', 'wav'),
         },
         'vrchat_mic': {
+            'sync_vrc_mic_state': bool(config.SYNC_VRC_MIC_STATE),
             'detection_enabled': bool(getattr(config, 'VRCHAT_MIC_DETECTION_ENABLED', True)),
             'user_open': getattr(config, 'VRCHAT_MIC_USER_OPEN', None),
         },
@@ -449,6 +421,9 @@ def get_config_dict():
         # 翻译配置
         'translation': {
             'enable_translation': config.ENABLE_TRANSLATION,
+            'self_correction_mode': config.SELF_CORRECTION_MODE,
+            'self_confirm_before_send': config.SELF_CONFIRM_BEFORE_SEND,
+            'self_asr_glossary_fix_enabled': config.SELF_ASR_GLOSSARY_FIX_ENABLED,
             'source_language': config.SOURCE_LANGUAGE,
             'target_language': config.TARGET_LANGUAGE,
             'secondary_target_language': getattr(config, 'SECONDARY_TARGET_LANGUAGE', None),
@@ -491,9 +466,12 @@ def get_config_dict():
         },
         # 麦克风控制配置
         'mic_control': {
-            'enable_mic_control': config.ENABLE_MIC_CONTROL,
+            'sync_vrc_mic_state': bool(config.SYNC_VRC_MIC_STATE),
+            'enable_mic_control': bool(config.SYNC_VRC_MIC_STATE),
             'mute_delay_seconds': config.MUTE_DELAY_SECONDS,
             'mic_device_id': getattr(config, 'MIC_DEVICE_ID', None),
+            'mic_auto_gain': config.MIC_AUTO_GAIN,
+            'mic_gain_db': config.MIC_GAIN_DB,
             'enable_double_mute_clear': getattr(config, 'ENABLE_DOUBLE_MUTE_CLEAR', True),
         },
         # 语言检测器配置
@@ -512,9 +490,8 @@ def get_config_dict():
             'enabled': bool(getattr(config, 'OTHERS_TRANSLATION_ENABLED', False)),
             'speaker_similarity': float(getattr(config, 'OTHERS_SPEAKER_SIMILARITY', 0.75)),
             'history_limit': int(getattr(config, 'OTHERS_HISTORY_LIMIT', 8)),
-            'asr_backend': _sanitize_others_asr_backend(
-                getattr(config, 'OTHERS_ASR_BACKEND', '')
-            ),
+            'asr_model': others_model,
+            'asr_backend': config.resolve_asr_model(others_model, international=False)[0] if others_model else '',
             'target_language': (
                 canonicalize_output_language(
                     getattr(config, 'OTHERS_TARGET_LANGUAGE', '')
@@ -523,22 +500,21 @@ def get_config_dict():
                 or 'zh-CN'
             ),
         },
-        'screen_translation': {
-            'enabled': bool(getattr(config, 'SCREEN_TRANSLATION_ENABLED', False)),
-            'target_language': (
-                canonicalize_output_language(getattr(config, 'SCREEN_TARGET_LANGUAGE', ''))
-                or 'zh-CN'
-            ),
-            'hotkey': getattr(config, 'SCREEN_HOTKEY', ''),
-            'ocr_base_url': getattr(config, 'SCREEN_OCR_BASE_URL', ''),
-            'ocr_model': getattr(config, 'SCREEN_OCR_MODEL', ''),
+        'spatial': {
+            **_spatial_payload(),
+            'ocr_base_url': config.SCREEN_OCR_BASE_URL,
+            'ocr_model': config.SCREEN_OCR_MODEL,
         },
+        'api': {'mode': config.API_MODE},
         'panel': {
             'width': getattr(config, 'PANEL_WIDTH', 600),
+            'desktop_snip_hotkey': str(getattr(config, 'DESKTOP_SNIP_HOTKEY', 'Alt+Shift+Q') or 'Alt+Shift+Q'),
         },
         'display': {
             'mode': _normalize_display_mode(getattr(config, 'DISPLAY_MODE', 'desktop')),
         },
+        'desktop_overlay_enabled': _desktop_overlay_enabled(),
+        'vr_overlay_enabled': _vr_overlay_enabled(),
         # OSC配置
         'osc': {
             'server_ip': config.OSC_SERVER_IP,
@@ -552,23 +528,183 @@ def get_config_dict():
             'send_error_messages': bool(getattr(config, 'OSC_SEND_ERROR_MESSAGES', False)),
         },
         'local_asr': _local_asr_config_dict() if is_local_asr_ui_enabled() else None,
+        'local_translation': _local_translation_config_dict(),
         'config_applied_at_ms': int(getattr(config, 'CONFIG_APPLIED_AT_MS', 0) or 0),
         'backend_boot_ms': int(getattr(config, 'BACKEND_BOOT_MS', 0) or 0),
     }
 
 
+def _self_config_update():
+    from app_state import get_state
+    state = get_state()
+    callback = state.recognition_callback if state is not None else None
+    return callback.updating_config() if callback is not None else nullcontext()
+
+
+_config_write_lock = threading.RLock()
+spatial_runtime = SpatialTranslationRuntime(_config_write_lock)
+
+
+def _asr_settings_from_payload(data):
+    self_model, others_model = config.PREFERRED_ASR_BACKEND, config.OTHERS_ASR_BACKEND
+    asr = data.get('asr') or {}
+    others = data.get('others_translation') or {}
+    api_mode = (data.get('api') or {}).get('mode', data.get('API_MODE'))
+    engine = (data.get('local_asr') or {}).get('engine') or data.get('LOCAL_ASR_ENGINE') or config.LOCAL_ASR_ENGINE
+    inferred = {'bailian': 'qwen_audio3', 'custom': 'custom_stt'}.get(api_mode, self_model)
+    legacy_self = data.get('ASR_MODEL', data.get('ASR_BACKEND', data.get('PREFERRED_ASR_BACKEND', inferred)))
+    legacy_others = data.get('OTHERS_ASR_MODEL', data.get('OTHERS_ASR_BACKEND', others_model))
+    self_model = asr.get('model', asr.get('preferred_backend', asr.get('asr_backend', legacy_self)))
+    others_model = others.get('asr_model', others.get('asr_backend', legacy_others))
+    return (
+        config.normalize_asr_model(self_model, engine),
+        config.normalize_asr_model(others_model, engine, allow_follow=True),
+    )
+
+
 def update_config(config_data):
-    """更新配置"""
+    """Apply settings and keep the running ASR lanes on their existing sessions on failure."""
+    from app_state import get_state
+    from log_tools import redact
+
+    with _config_write_lock:
+        snapshot = _snapshot_runtime_config()
+        old_models = config.selected_asr_models()
+        try:
+            self_model, others_model = _asr_settings_from_payload(config_data)
+        except (AttributeError, TypeError, ValueError):
+            return False, 'msg.invalidAsrModel', '无效的语音识别模型'
+        with _self_config_update():
+            result = _update_config(config_data, self_model)
+        if not result[0]:
+            return result
+        endpoint_changed = config.USE_INTERNATIONAL_ENDPOINT != snapshot['USE_INTERNATIONAL_ENDPOINT']
+        state = get_state()
+        try:
+            if (self_model, others_model) != old_models or endpoint_changed:
+                lifecycle = _get_service_lifecycle()
+                if lifecycle in {'starting', 'stopping'}:
+                    raise RuntimeError('服务正在启动或停止，请稍后重试')
+                if lifecycle == 'running' and state is not None:
+                    import main as main_module
+
+                    main_module.submit_asr_switch(
+                        self_model, others_model, endpoint_changed=endpoint_changed,
+                    )
+            config.PREFERRED_ASR_BACKEND = self_model
+            config.OTHERS_ASR_BACKEND = others_model
+        except Exception as exc:
+            secrets = [
+                secret
+                for attr in (*RUNTIME_CREDENTIAL_FIELDS.values(), 'CUSTOM_API_KEY')
+                for secret in (getattr(config, attr, ''), snapshot.get(attr, ''))
+            ]
+            with _self_config_update():
+                _restore_runtime_config(snapshot)
+            return False, 'msg.asrSwitchFailed', redact(str(exc), secrets)[:500]
+        with _self_config_update():
+            callback = state.recognition_callback if state is not None else None
+            confirm = (config_data.get('translation') or {}).get('self_confirm_before_send', config.SELF_CONFIRM_BEFORE_SEND)
+            _set_self_confirm_mode(confirm, callback)
+            config.bump_config_applied_at_ms()
+        spatial_runtime.invalidate()
+        if _get_service_lifecycle() == 'running' and getattr(state, 'main_loop', None):
+            import main as main_module
+            changes = {
+                mode: getattr(config, field)
+                for mode, field in config.TRANSLATION_TOGGLE_FIELDS.items()
+                if getattr(config, field) != snapshot[field]
+            }
+            mic_changed = any(getattr(config, field) != snapshot[field] for field in (
+                'SYNC_VRC_MIC_STATE', 'VRCHAT_MIC_DETECTION_ENABLED', 'VRCHAT_MIC_USER_OPEN',
+            ))
+            state.main_loop.call_soon_threadsafe(
+                _schedule_runtime_config, state, main_module, changes, mic_changed,
+            )
+        return result
+
+
+def _schedule_runtime_config(state, main_module, changes, mic_changed):
+    async def apply():
+        await main_module.set_mode_toggles(state, changes, keep_service_warm=False, retry_modes=True)
+        if mic_changed:
+            try:
+                await main_module.apply_vrc_mic_sync(state)
+            except Exception:
+                app.logger.warning('Could not apply VRChat microphone sync')
+    state.main_loop.create_task(apply())
+
+
+def _mic_sync_setting(data, mic):
+    for section, field in (
+        (data, 'sync_vrc_mic_state'), (data, 'SYNC_VRC_MIC_STATE'),
+        (mic, 'sync_vrc_mic_state'), (mic, 'enable_mic_control'),
+        (data, 'enable_mic_control'), (data, 'ENABLE_MIC_CONTROL'),
+        (data.get('vrchat_mic') or {}, 'sync_vrc_mic_state'),
+    ):
+        if field in section:
+            enabled = section[field]
+            if type(enabled) is not bool:
+                raise ValueError('sync_vrc_mic_state must be a boolean')
+            return enabled
+    return config.SYNC_VRC_MIC_STATE
+
+
+def _update_config(config_data, self_model):
     snapshot = _snapshot_runtime_config()
     try:
+        translation = config_data.get('translation', {})
+        confirm = translation.get('self_confirm_before_send', config.SELF_CONFIRM_BEFORE_SEND)
+        if type(confirm) is not bool:
+            return False, 'msg.invalidSelfConfirmSetting', '发送前确认开关必须为布尔值'
+        from app_state import get_state
+        state = get_state()
+        backend = config.resolve_asr_model(self_model)[0]
+        callback = state.recognition_callback if state is not None else None
+        if confirm and (
+            backend == 'custom_audio' or (callback and state.current_asr_backend == 'custom_audio')
+        ):
+            return False, 'msg.selfConfirmUnsupported', '音频直译不支持发送前确认'
+        if 'self_correction_mode' in translation and translation['self_correction_mode'] not in SELF_CORRECTION_MODES:
+            return False, 'msg.invalidSelfCorrectionMode', '无效的口述修正模式'
+        if ('self_asr_glossary_fix_enabled' in translation
+                and type(translation['self_asr_glossary_fix_enabled']) is not bool):
+            return False, 'msg.invalidGlossaryFixSetting', '热词音近纠偏开关必须为布尔值'
+        mic = config_data.get('mic_control', {})
+        if not isinstance(mic, dict):
+            return False, 'msg.invalidMicGainSetting', 'mic_control must be an object'
+        try:
+            sync_mic = _mic_sync_setting(config_data, mic)
+            toggles = _read_toggles(config_data.get('toggles', {}))
+            desktop_enabled = config_data.get('desktop_overlay_enabled', _desktop_overlay_enabled())
+            if type(desktop_enabled) is not bool:
+                raise ValueError('desktop_overlay_enabled must be a boolean')
+            vr_enabled = config_data.get('vr_overlay_enabled', _vr_overlay_enabled())
+            if type(vr_enabled) is not bool:
+                raise ValueError('vr_overlay_enabled must be a boolean')
+        except ValueError as exc:
+            return False, 'msg.invalidToggleSetting', str(exc)
+        mic_auto_gain = mic.get('mic_auto_gain', config.MIC_AUTO_GAIN)
+        if not isinstance(mic_auto_gain, bool):
+            return False, 'msg.invalidMicGainSetting', 'mic_auto_gain must be a boolean'
+        raw_gain = mic.get('mic_gain_db', config.MIC_GAIN_DB)
+        try:
+            mic_gain_db = float(raw_gain)
+        except (TypeError, ValueError, OverflowError):
+            return False, 'msg.invalidMicGainSetting', 'mic_gain_db must be a finite number'
+        if isinstance(raw_gain, bool) or not math.isfinite(mic_gain_db):
+            return False, 'msg.invalidMicGainSetting', 'mic_gain_db must be a finite number'
         api_keys = config_data.get('api_keys') or {}
-        update_runtime_credentials(api_keys)
+        mode = (config_data.get('api') or {}).get('mode', config_data.get('API_MODE'))
+        if mode in ('bailian', 'custom'):
+            if config.API_MODE != mode and 'screen_ocr' not in api_keys:
+                config.SCREEN_OCR_API_KEY = ''
+            config.API_MODE = mode
+        update_runtime_credentials(api_keys, notify=False)
 
         # 更新ASR配置
         if 'asr' in config_data:
             asr = config_data['asr']
-            if 'preferred_backend' in asr:
-                config.PREFERRED_ASR_BACKEND = _sanitize_preferred_backend(asr['preferred_backend'])
             if 'qwen_audio3_model' in asr:
                 model_name = (asr['qwen_audio3_model'] or '').strip()
                 config.QWEN_AUDIO3_ASR_MODEL = (
@@ -639,6 +775,10 @@ def update_config(config_data):
         # 更新翻译配置
         if 'translation' in config_data:
             trans = config_data['translation']
+            if 'self_correction_mode' in trans:
+                config.SELF_CORRECTION_MODE = trans['self_correction_mode']
+            if 'self_asr_glossary_fix_enabled' in trans:
+                config.SELF_ASR_GLOSSARY_FIX_ENABLED = trans['self_asr_glossary_fix_enabled']
             if 'enable_translation' in trans:
                 config.ENABLE_TRANSLATION = trans['enable_translation']
             if 'source_language' in trans:
@@ -706,12 +846,32 @@ def update_config(config_data):
             if 'show_original_and_lang_tag' in trans:
                 config.SHOW_ORIGINAL_AND_LANG_TAG = bool(trans['show_original_and_lang_tag'])
         
+        local_translation = config_data.get('local_translation') or {}
+        if not isinstance(local_translation, dict):
+            raise ValueError('Invalid local translation settings')
+        if 'model' in local_translation:
+            model = local_translation['model']
+            if not isinstance(model, str) or model not in local_translation_models.LOCAL_TRANSLATION_MODELS:
+                raise ValueError('Unknown local translation model')
+            config.LOCAL_TRANSLATION_MODEL = model
+        if 'custom_path' in local_translation:
+            path = local_translation['custom_path']
+            if not isinstance(path, str):
+                raise ValueError('Invalid local translation model path')
+            config.LOCAL_TRANSLATION_CUSTOM_PATH = path.strip()
+        for field, minimum in (('n_gpu_layers', -1), ('n_ctx', 128)):
+            if field in local_translation:
+                value = local_translation[field]
+                if type(value) is not int or value < minimum:
+                    raise ValueError(f'Invalid local translation {field}')
+                setattr(config, f'LOCAL_TRANSLATION_{field.upper()}', value)
+
         # 更新麦克风控制配置
         if 'mic_control' in config_data:
-            mic = config_data['mic_control']
-            if 'enable_mic_control' in mic:
-                # 固定开启：VRChat 麦克风没开时不跑自我识别，忽略旧页面传来的 False
-                config.ENABLE_MIC_CONTROL = True
+            if 'mic_auto_gain' in mic:
+                config.MIC_AUTO_GAIN = mic_auto_gain
+            if 'mic_gain_db' in mic:
+                config.MIC_GAIN_DB = config.clamp_mic_gain_db(mic_gain_db)
             if 'mute_delay_seconds' in mic:
                 config.MUTE_DELAY_SECONDS = float(mic['mute_delay_seconds'])
             if 'enable_double_mute_clear' in mic:
@@ -773,37 +933,25 @@ def update_config(config_data):
                     config.OTHERS_HISTORY_LIMIT = max(1, int(ot['history_limit']))
                 except (TypeError, ValueError):
                     pass
-            if 'asr_backend' in ot:
-                config.OTHERS_ASR_BACKEND = _sanitize_others_asr_backend(ot.get('asr_backend'))
             if 'target_language' in ot:
                 lang = canonicalize_output_language(ot.get('target_language')) or ''
                 config.OTHERS_TARGET_LANGUAGE = lang
 
-        if 'screen_translation' in config_data and config_data['screen_translation']:
-            sc = config_data['screen_translation']
-            if 'enabled' in sc:
-                config.SCREEN_TRANSLATION_ENABLED = bool(sc['enabled'])
-            if 'target_language' in sc:
-                config.SCREEN_TARGET_LANGUAGE = (
-                    canonicalize_output_language(sc.get('target_language')) or 'zh-CN'
-                )
-            if 'hotkey' in sc:
-                config.SCREEN_HOTKEY = str(sc.get('hotkey') or '').strip()
-            if 'ocr_base_url' in sc:
-                config.SCREEN_OCR_BASE_URL = (
-                    str(sc.get('ocr_base_url') or '').strip()
-                    or 'https://dashscope.aliyuncs.com/compatible-mode/v1'
-                )
-            if 'ocr_model' in sc:
-                config.SCREEN_OCR_MODEL = str(sc.get('ocr_model') or '').strip() or 'qwen3.5-ocr'
+        _apply_spatial_config(config_data)
 
         if isinstance(config_data.get('display'), dict) and 'mode' in config_data['display']:
             config.DISPLAY_MODE = _normalize_display_mode(config_data['display'].get('mode'))
+        config.DESKTOP_OVERLAY_ENABLED = desktop_enabled
+        config.VR_OVERLAY_ENABLED = vr_enabled
 
         if 'panel' in config_data:
             panel = config_data['panel']
             if 'width' in panel:
                 config.PANEL_WIDTH = max(300, int(panel['width']))
+            if 'desktop_snip_hotkey' in panel:
+                hotkey = str(panel.get('desktop_snip_hotkey') or '').strip() or 'Alt+Shift+Q'
+                config.DESKTOP_SNIP_HOTKEY = hotkey
+                _notify_desktop_hotkey_changed(hotkey)
 
         if 'osc' in config_data:
             osc = config_data['osc']
@@ -851,7 +999,8 @@ def update_config(config_data):
             if 'interim_interval' in local_asr:
                 config.LOCAL_INTERIM_INTERVAL = float(local_asr['interim_interval'])
         
-        config.bump_config_applied_at_ms()
+        config.set_vrc_mic_sync(sync_mic)
+        _store_toggles(toggles)
         return True, 'msg.configUpdated', '配置已更新'
     except json.JSONDecodeError:
         _restore_runtime_config(snapshot)
@@ -860,15 +1009,15 @@ def update_config(config_data):
         _restore_runtime_config(snapshot)
         if 'extra_body' in str(e):
             return False, 'msg.invalidExtraBodyJson', str(e)
-        print(f'Error updating config: {e}')
+        app.logger.warning('Configuration update failed')
         return False, 'msg.configUpdateFailed', '配置更新失败'
-    except Exception as e:
+    except Exception:
         _restore_runtime_config(snapshot)
-        print(f'Error updating config: {e}')
+        app.logger.warning('Configuration update failed')
         return False, 'msg.configUpdateFailed', '配置更新失败'
 
 
-def run_service_async(initial_modes=('self',)):
+def run_service_async(initial_modes=None, *, keep_service_warm=False):
     """在独立线程中运行异步服务；initial_modes 是服务起来后要启动的模式。"""
     global service_loop, stop_event
     
@@ -877,6 +1026,12 @@ def run_service_async(initial_modes=('self',)):
     asyncio.set_event_loop(service_loop)
 
     def _lifecycle_callback(lifecycle: str, recognition_active: Optional[bool] = None):
+        if lifecycle in {'starting', 'running'} and _get_service_lifecycle() == 'stopping':
+            from app_state import get_state
+            state = get_state()
+            if state is not None and state.stop_event is not None:
+                state.stop_event.set()
+            return
         _set_service_status(
             lifecycle=lifecycle,
             recognition_active=recognition_active,
@@ -890,7 +1045,8 @@ def run_service_async(initial_modes=('self',)):
             main.main(
                 keep_oscquery_alive=True,
                 lifecycle_callback=_lifecycle_callback,
-                initial_modes=tuple(initial_modes),
+                initial_modes=initial_modes,
+                keep_alive_when_all_stopped=keep_service_warm,
             )
         )
         # 运行完成后获取 main 模块中的 stop_event 引用
@@ -1045,6 +1201,52 @@ def receive_vrcx_context():
     return ('', 204)
 
 
+def _local_translation_config_dict():
+    return {
+        'model': config.LOCAL_TRANSLATION_MODEL,
+        'custom_path': config.LOCAL_TRANSLATION_CUSTOM_PATH,
+        'n_gpu_layers': config.LOCAL_TRANSLATION_N_GPU_LAYERS,
+        'n_ctx': config.LOCAL_TRANSLATION_N_CTX,
+    }
+
+
+@app.route('/api/local-translation/status', methods=['GET'])
+def local_translation_status():
+    from local_asr.model_manager import qwen_llama_runtime_dir
+
+    selected = _local_translation_config_dict()
+    runtime = qwen_llama_runtime_dir()
+    models = {}
+    for model_id, entry in local_translation_models.LOCAL_TRANSLATION_MODELS.items():
+        cached = local_translation_models.is_model_ready(model_id, selected['custom_path'])
+        models[model_id] = {
+            'name': entry['name'],
+            'downloadable': 'url' in entry,
+            'cached': cached,
+            'ready': cached and runtime is not None,
+        }
+    return jsonify(
+        models=models, active_model=selected['model'] if config.TRANSLATION_API_TYPE == 'local_llm' else None,
+        selected_model=selected['model'], runtime_available=runtime is not None,
+        runtime_path=str(runtime) if runtime is not None else None,
+        storage_path=str(local_translation_models.storage_dir()),
+        download=local_translation_models.get_download_status(),
+    )
+
+
+@app.route('/api/local-translation/download', methods=['POST'])
+def local_translation_download():
+    payload = request.get_json(silent=True)
+    model = payload.get('model') if isinstance(payload, dict) else None
+    if not isinstance(model, str):
+        return jsonify(success=False), 400
+    try:
+        started = local_translation_models.download_local_translation_model(model)
+    except ValueError:
+        return jsonify(success=False), 400
+    return jsonify(success=True, started=started, download=local_translation_models.get_download_status())
+
+
 @app.route('/api/local-asr/status', methods=['GET'])
 def get_local_asr_status():
     """获取本地 ASR 下载/可用状态。"""
@@ -1066,8 +1268,50 @@ def get_local_asr_status():
         'success': True,
         'ui_enabled': is_local_asr_ui_enabled(),
         'engines': engines,
-        'download': _snapshot_local_asr_download_state(),
+        'download': get_download_status(),
     })
+
+
+def _asr_models_payload():
+    self_model, others_model = config.selected_asr_models()
+    international = config.USE_INTERNATIONAL_ENDPOINT
+    return {
+        'success': True,
+        'self_model': self_model,
+        'others_model': others_model,
+        'effective_self': 'qwen_audio3' if self_model == 'dashscope' and international else self_model,
+        'effective_others': (
+            'qwen_audio3' if (others_model or self_model) == 'dashscope' and international
+            else others_model or self_model
+        ),
+        'models': [
+            {'id': model, 'available': not (
+                (model == 'dashscope' and international)
+                or (model.startswith('local:') and not is_local_asr_build_enabled())
+            ), 'reason': 'asr.dashscopeDisabled' if model == 'dashscope' and international else None}
+            for model in config.ASR_MODEL_IDS
+        ],
+    }
+
+
+@app.route('/api/asr/models', methods=['GET', 'POST'])
+def asr_models_api():
+    if request.method == 'GET':
+        return jsonify(_asr_models_payload())
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict) or not set(data).intersection({'self_model', 'others_model'}):
+        return jsonify(success=False, message_id='msg.invalidAsrModel', message='请选择语音识别模型'), 400
+    update = {}
+    if 'self_model' in data:
+        update['asr'] = {'model': data['self_model']}
+    if 'others_model' in data:
+        update['others_translation'] = {'asr_model': data['others_model']}
+    ok, message_id, message = update_config(update)
+    if not ok:
+        return jsonify(success=False, message_id=message_id, message=message), (
+            400 if message_id == 'msg.invalidAsrModel' else 409
+        )
+    return jsonify(_asr_models_payload())
 
 
 @app.route('/api/local-asr/download', methods=['POST'])
@@ -1081,16 +1325,9 @@ def download_local_asr():
     if engine not in LOCAL_ASR_ENGINES:
         return jsonify({'success': False, 'message': f'Unsupported engine: {engine}'}), 400
 
-    snapshot = _snapshot_local_asr_download_state()
-    if snapshot.get('running'):
+    if not start_model_download(engine):
         return jsonify({'success': False, 'message': 'Another local ASR download is already running'}), 409
 
-    worker = threading.Thread(
-        target=_download_local_asr_worker,
-        args=(engine,),
-        daemon=True,
-    )
-    worker.start()
     return jsonify({'success': True, 'message': 'download started', 'engine': engine})
 
 
@@ -1099,7 +1336,7 @@ def get_local_asr_download_progress():
     """查询本地 ASR 下载状态。"""
     if not is_local_asr_build_enabled():
         return jsonify({'success': False, 'message': 'Local ASR is disabled in this build'}), 404
-    return jsonify({'success': True, **_snapshot_local_asr_download_state()})
+    return jsonify({'success': True, **get_download_status()})
 
 
 @app.route('/api/credentials/status', methods=['GET'])
@@ -1129,7 +1366,7 @@ def update_config_api():
                 if _get_service_lifecycle() == 'running' and service_loop is not None:
                     import main as main_module
                     # 在主服务的事件循环线程安全地调度热更新操作
-                    service_loop.call_soon_threadsafe(getattr(main_module, 'reinitialize_translator_compat', lambda: None))
+                    service_loop.call_soon_threadsafe(main_module.reinitialize_translator_compat)
             except Exception as e:
                 print(f'Error notifying service to reload translator: {e}')
 
@@ -1137,10 +1374,18 @@ def update_config_api():
                 'success': True,
                 'message_id': message_id,
                 'message': message,
+                **_toggle_status(config_only=True),
                 'config_applied_at_ms': int(getattr(config, 'CONFIG_APPLIED_AT_MS', 0) or 0),
             })
         else:
-            status_code = 400 if message_id == 'msg.invalidExtraBodyJson' else 500
+            status_code = 400 if message_id in {
+                'msg.invalidExtraBodyJson', 'msg.invalidSelfCorrectionMode', 'msg.invalidGlossaryFixSetting',
+                'msg.invalidSelfConfirmSetting', 'msg.selfConfirmUnsupported', 'msg.invalidAsrModel',
+                'msg.invalidMicGainSetting',
+                'msg.invalidToggleSetting',
+            } else 500
+            if message_id == 'msg.asrSwitchFailed':
+                status_code = 409
             return jsonify({'success': False, 'message_id': message_id, 'message': message}), status_code
     except Exception as e:
         print(f'Error updating config: {e}')
@@ -1169,12 +1414,30 @@ def get_status():
     # 悬浮窗快捷按钮、语音控制插件也会改这几个，网页轮询时跟着改表单（不然下次保存又改回去）
     status['secondary_target_language'] = getattr(config, 'SECONDARY_TARGET_LANGUAGE', None) or ''
     status['others_target_language'] = getattr(config, 'OTHERS_TARGET_LANGUAGE', '') or ''
-    status['screen_target_language'] = getattr(config, 'SCREEN_TARGET_LANGUAGE', '') or ''
+    status['spatial'] = _spatial_payload()
     status['config_applied_at_ms'] = int(getattr(config, 'CONFIG_APPLIED_AT_MS', 0) or 0)
+    from app_state import get_state
+    state = get_state()
+    status.update(_toggle_status(state))
+    if status['running'] and state is not None:
+        status['recognition_active'] = getattr(state, 'recognition_active', False)
+    selection = getattr(state, 'self_asr_selection', None)
+    if selection is not None:
+        backend, engine = selection
+        status['backend'] = f'local:{engine}' if engine else backend
+    status['self_confirm_mode'] = config.SELF_CONFIRM_BEFORE_SEND
+    status['self_confirm_supported'] = self_confirm.supported(state)
     status['backend_boot_ms'] = int(getattr(config, 'BACKEND_BOOT_MS', 0) or 0)
     status['local_asr_ui_enabled'] = is_local_asr_ui_enabled()
     status['modes'] = _snapshot_mode_status()
     status['display_mode'] = _normalize_display_mode(getattr(config, 'DISPLAY_MODE', 'desktop'))
+    status['desktop_overlay_enabled'] = _desktop_overlay_enabled()
+    try:
+        from panel_launcher import has_running_panel
+        status['desktop_overlay_running'] = bool(has_running_panel())
+    except Exception:
+        status['desktop_overlay_running'] = False
+    status['vr_overlay_enabled'] = _vr_overlay_enabled()
     try:
         import vr_bridge
         status['vr_overlay'] = vr_bridge.overlay_status()
@@ -1183,7 +1446,35 @@ def get_status():
     return jsonify(status)
 
 
-SERVICE_MODES = ('self', 'others', 'screen')
+SERVICE_MODES = ('self', 'others')
+
+
+def _toggle_status(state=None, *, config_only=False):
+    if not config_only and state is None:
+        from app_state import get_state
+        state = get_state()
+    live = state is not None and not config_only and _get_service_lifecycle() == 'running'
+    return {
+        'toggles': {
+            mode: bool(getattr(state, f'{mode}_enabled', getattr(config, field))) if live else bool(getattr(config, field))
+            for mode, field in config.TRANSLATION_TOGGLE_FIELDS.items()
+        },
+        'sync_vrc_mic_state': bool(config.SYNC_VRC_MIC_STATE),
+    }
+
+
+def _read_toggles(body):
+    if not isinstance(body, dict):
+        raise ValueError('toggles must be an object')
+    changes = {mode: body[mode] for mode in config.TRANSLATION_TOGGLE_FIELDS if mode in body}
+    if any(type(value) is not bool for value in changes.values()):
+        raise ValueError('translation toggles must be booleans')
+    return changes
+
+
+def _store_toggles(changes):
+    for mode, enabled in changes.items():
+        setattr(config, config.TRANSLATION_TOGGLE_FIELDS[mode], enabled)
 
 
 def _snapshot_mode_status() -> dict:
@@ -1235,22 +1526,94 @@ def _wait_for_lifecycle(targets: set, timeout: float) -> str:
     return lifecycle
 
 
-def _start_service_thread(modes) -> None:
+def _start_service_thread(modes, *, keep_service_warm=False) -> None:
     global service_thread
     backend = _sanitize_preferred_backend(config.PREFERRED_ASR_BACKEND)
     _set_service_status(lifecycle='starting', recognition_active=False, backend=backend)
-    service_thread = threading.Thread(target=run_service_async, args=(tuple(modes),), daemon=True)
+    service_thread = threading.Thread(
+        target=run_service_async, args=(tuple(modes),),
+        kwargs={'keep_service_warm': keep_service_warm}, daemon=True,
+    )
     service_thread.start()
+
+
+@app.route('/api/toggles', methods=['GET', 'POST'])
+def toggles_route():
+    success, code, message = True, 200, ''
+    if request.method == 'POST':
+        data = request.get_json(silent=True)
+        try:
+            changes = _read_toggles(data)
+            credentials = data.get('api_keys', {})
+            if not isinstance(credentials, dict):
+                raise ValueError('api_keys must be an object')
+        except ValueError as exc:
+            return jsonify({'success': False, **_toggle_status(), 'modes': _snapshot_mode_status(),
+                            'lifecycle': _get_service_lifecycle(), 'message': str(exc)}), 400
+        with _config_write_lock:
+            lifecycle = _get_service_lifecycle()
+            warm_requested = not changes or any(mode in changes for mode in SERVICE_MODES)
+            if lifecycle == 'stopping':
+                success, code, message = False, 409, '服务正在停止，请稍后再试'
+            else:
+                try:
+                    old_keys = tuple(getattr(config, field) for field in RUNTIME_CREDENTIAL_FIELDS.values())
+                    update_runtime_credentials(credentials, notify=False)
+                    keys_changed = old_keys != tuple(getattr(config, field) for field in RUNTIME_CREDENTIAL_FIELDS.values())
+                    if keys_changed:
+                        spatial_runtime.invalidate()
+                    _store_toggles(changes)
+                    if changes:
+                        config.bump_config_applied_at_ms()
+                    if lifecycle == 'stopped' and warm_requested:
+                        modes = [mode for mode in SERVICE_MODES if getattr(config, config.TRANSLATION_TOGGLE_FIELDS[mode])]
+                        _start_service_thread(modes, keep_service_warm=True)
+                    elif lifecycle == 'running':
+                        import main as main_module
+                        if keys_changed and service_loop is not None:
+                            service_loop.call_soon_threadsafe(main_module.reinitialize_translator_compat)
+                        main_module.submit_runtime_action(
+                            main_module.set_mode_toggles, changes,
+                            keep_service_warm=warm_requested, retry_modes=keys_changed,
+                        )
+                    elif lifecycle == 'starting':
+                        # The initial mode list may already have been captured by the service thread.
+                        threading.Thread(target=_apply_toggles_after_start, daemon=True).start()
+                except Exception:
+                    if lifecycle == 'stopped':
+                        _set_service_status(lifecycle='stopped', recognition_active=False)
+                    success, code, message = False, 503, '无法更新翻译开关'
+        panel_options = data.get('panel_options')
+        if success and isinstance(panel_options, dict):
+            _auto_launch_startup_overlays(panel_options)
+    return jsonify({'success': success, **_toggle_status(), 'modes': _snapshot_mode_status(),
+                    'lifecycle': _get_service_lifecycle(), 'message': message,
+                    'desktop_overlay_enabled': _desktop_overlay_enabled(),
+                    'vr_overlay_enabled': _vr_overlay_enabled(),
+                    'config_applied_at_ms': config.CONFIG_APPLIED_AT_MS}), code
+
+
+def _apply_toggles_after_start():
+    if _wait_for_lifecycle({'running', 'stopped'}, 60.0) == 'running':
+        import main as main_module
+        try:
+            with _config_write_lock:
+                main_module.submit_runtime_action(
+                    main_module.set_mode_toggles, _toggle_status(config_only=True)['toggles'],
+                )
+        except RuntimeError:
+            pass
 
 
 @app.route('/api/modes/start', methods=['POST'])
 def start_modes_route():
-    """单独启动一个或多个模式（self / others / screen）。服务没跑会自动拉起。"""
+    """单独启动一个或多个模式（self / others）。服务没跑会自动拉起。"""
     data = request.json or {}
     modes = _sanitize_modes(data.get('modes'))
     if not modes:
         return jsonify({'success': False, 'message': 'modes is required'}), 400
-    update_runtime_credentials(data.get('api_keys') or {})
+    with _config_write_lock, _self_config_update():
+        update_runtime_credentials(data.get('api_keys') or {})
 
     extra = {}
     if 'self' in modes:
@@ -1274,7 +1637,10 @@ def start_modes_route():
 
     if lifecycle == 'stopped':
         try:
-            _start_service_thread(modes)
+            with _config_write_lock:
+                _store_toggles(dict.fromkeys(SERVICE_MODES, False) | dict.fromkeys(modes, True))
+                config.bump_config_applied_at_ms()
+                _start_service_thread(modes)
         except Exception as e:
             _set_service_status(lifecycle='stopped', recognition_active=False)
             return jsonify({'success': False, 'message': f'启动失败: {e}'}), 500
@@ -1293,6 +1659,9 @@ def start_modes_route():
     try:
         import main as main_module
         results = main_module.submit_mode_action('start', modes)
+        with _config_write_lock:
+            _store_toggles(dict.fromkeys(modes, True))
+            config.bump_config_applied_at_ms()
     except Exception as e:
         return jsonify({'success': False, 'message': f'启动失败: {e}'}), 500
     failed = {m: msg for m, (ok, msg) in results.items() if not ok}
@@ -1315,6 +1684,9 @@ def stop_modes_route():
         return jsonify({'success': False, 'message': 'modes is required'}), 400
     with _pending_modes_lock:
         _pending_modes.difference_update(modes)
+    with _config_write_lock:
+        _store_toggles(dict.fromkeys(modes, False))
+        config.bump_config_applied_at_ms()
     lifecycle = _get_service_lifecycle()
     if lifecycle == 'stopped':
         return jsonify({'success': True, 'lifecycle': 'stopped', 'message': '未在运行'})
@@ -1334,15 +1706,19 @@ def stop_modes_route():
 @app.route('/api/subtitles', methods=['GET'])
 def get_subtitles():
     """获取最新的一条字幕状态"""
+    from app_state import get_state
+    confirmation = self_confirm.payload(get_state())
     try:
         import sys
         if 'main' in sys.modules:
             import main as m
             if hasattr(m, 'subtitles_state'):
-                state = m.subtitles_state.copy()
+                state = getattr(m, '_compat_subtitles_state', lambda: m.subtitles_state)().copy()
                 snapshot = _snapshot_service_status()
                 state['running'] = snapshot['running']
                 state['lifecycle'] = snapshot['lifecycle']
+                state.update(_toggle_status())
+                state['modes'] = _snapshot_mode_status()
                 state['show_reverse_translation'] = bool(getattr(config, 'ENABLE_REVERSE_TRANSLATION', False))
                 state['target_language'] = config.TARGET_LANGUAGE
                 state['others_target_language'] = (
@@ -1354,7 +1730,8 @@ def get_subtitles():
                 )
                 state['config_applied_at_ms'] = int(getattr(config, 'CONFIG_APPLIED_AT_MS', 0) or 0)
                 state['backend_boot_ms'] = int(getattr(config, 'BACKEND_BOOT_MS', 0) or 0)
-                others = getattr(m, 'others_subtitles_state', None)
+                live = get_state()
+                others = getattr(live, 'others_subtitles_state', getattr(m, 'others_subtitles_state', None))
                 if isinstance(others, dict):
                     state['others'] = {
                         'display': others.get('display', ''),
@@ -1389,12 +1766,14 @@ def get_subtitles():
                         'capture_pid': None,
                         'speaker_count': 0,
                     }
-                state['screen'] = _screen_payload()
+                state.update(confirmation)
                 return jsonify(state)
     except Exception:
         pass
 
     return jsonify({
+        **_toggle_status(),
+        "modes": _snapshot_mode_status(),
         "original": "",
         "translated": "",
         "reverse_translated": "",
@@ -1417,67 +1796,368 @@ def get_subtitles():
             "capture_pid": None,
             "speaker_count": 0,
         },
-        "screen": _screen_payload(),
+        **confirmation,
     })
 
 
-def _screen_payload() -> dict:
-    """屏幕悬浮窗要显示的内容。"""
-    payload = {
-        'enabled': _snapshot_mode_status()['screen'] == 'running',
-        'target_language': (
-            canonicalize_output_language(getattr(config, 'SCREEN_TARGET_LANGUAGE', None))
-            or 'zh-CN'
-        ),
-        'status': 'idle',
-        'message': '',
-        'items': [],
-        'busy': False,
-        'updated_at': 0,
-        'hotkey': '',
-    }
+def _spatial_payload() -> dict:
+    with _config_write_lock:
+        return {'target_language': spatial_target_language(), 'ocr_provider': spatial_ocr_provider()}
+
+
+def _apply_spatial_config(data):
+    spatial, legacy = data.get('spatial'), data.get('screen_translation')
+    for name, key, old_name, normalize in (
+        ('SPATIAL_TARGET_LANGUAGE', 'target_language', 'SCREEN_TARGET_LANGUAGE',
+         lambda value: canonicalize_output_language(value) or 'zh-CN'),
+        ('SPATIAL_OCR_PROVIDER', 'ocr_provider', 'SPATIAL_OCR_PROVIDER',
+         lambda value: 'local' if value == 'local' else 'cloud'),
+        ('SCREEN_OCR_BASE_URL', 'ocr_base_url', 'SCREEN_OCR_BASE_URL', lambda value: str(value or '').strip()),
+        ('SCREEN_OCR_MODEL', 'ocr_model', 'SCREEN_OCR_MODEL', lambda value: str(value or '').strip()),
+        ('SCREEN_OCR_TIMEOUT', 'ocr_timeout', 'SCREEN_OCR_TIMEOUT', float),
+    ):
+        for section, field in ((spatial, key), (data, name), (legacy, key), (data, old_name)):
+            if isinstance(section, dict) and field in section:
+                value = normalize(section[field])
+                if name == 'SCREEN_OCR_TIMEOUT' and (not math.isfinite(value) or value <= 0):
+                    raise ValueError('invalid OCR timeout')
+                setattr(config, name, value)
+                break
+
+
+def _is_local_same_origin_request():
     try:
-        from app_state import get_state
-        app_state = get_state()
-        screen = getattr(app_state, 'screen_state', None) if app_state is not None else None
-        if isinstance(screen, dict):
-            payload.update({
-                'status': screen.get('status', 'idle'),
-                'message': screen.get('message', ''),
-                'items': [dict(item) for item in (screen.get('items') or [])],
-                'busy': bool(screen.get('busy', False)),
-                'updated_at': screen.get('updated_at', 0),
-                'hotkey': screen.get('hotkey', ''),
-            })
+        if not ipaddress.ip_address(request.remote_addr or '').is_loopback:
+            return False
+        host = urlsplit('//' + request.host)
+        port = host.port
+        if (host.hostname not in ('127.0.0.1', 'localhost', '::1') or host.username is not None
+                or port == 0 or host.path or host.query or host.fragment):
+            return False
+        origin = request.headers.get('Origin')
+        if origin is None:
+            return request.headers.get('Sec-Fetch-Site', 'none') in ('none', 'same-origin')
+        source = urlsplit(origin)
+        default_port = 443 if request.scheme == 'https' else 80
+        return (source.scheme == request.scheme and source.hostname == host.hostname
+                and source.port != 0 and (source.port or default_port) == (port or default_port)
+                and source.username is None and not (source.path or source.query or source.fragment))
+    except ValueError:
+        return False
+
+
+def _read_self_action():
+    if not _is_local_same_origin_request():
+        return None, (jsonify(success=False, message='forbidden'), 403)
+    if not request.is_json:
+        return None, (jsonify(success=False, message='invalid_request'), 415)
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict):
+        return None, (jsonify(success=False, message='invalid_request'), 400)
+    return data, None
+
+
+def _valid_self_version(identifier, revision):
+    return (
+        type(identifier) is str and len(identifier) == 32
+        and all(char in '0123456789abcdef' for char in identifier)
+        and type(revision) is int and 0 < revision < 2**53
+    )
+
+
+# Order draft action responses against snapshots already queued for VR over UDP.
+_self_action_lock = threading.Lock()
+_self_action_at = time.monotonic_ns()
+
+
+def _set_self_confirm_mode(enabled, callback):
+    if callback is not None:
+        callback.set_confirm_mode(enabled)
+    else:
+        config.SELF_CONFIRM_BEFORE_SEND = enabled
+
+
+def _pending_action(action, data):
+    global _self_action_at
+    from app_state import get_state
+    pending_id, revision = data.get('pending_id'), data.get('revision')
+    if not _valid_self_version(pending_id, revision):
+        return jsonify(success=False, message='invalid_request'), 400
+    with _self_action_lock:
+        controller = self_confirm.controller(get_state())
+        if not controller.pending_action(action, pending_id, revision):
+            return jsonify(success=False, message='stale'), 409
+        fields = controller.pending_payload()
+        _self_action_at = time.monotonic_ns()
+        action_at = _self_action_at
+    return jsonify({'success': True, 'self': fields, 'self_action_at': action_at}), 202 if action == 'confirm' else 200
+
+
+@app.route('/api/self-confirm/edit', methods=['POST'])
+def self_confirm_edit_route():
+    global _self_action_at
+    from app_state import get_state
+
+    data, error = _read_self_action()
+    if error:
+        return error
+    op, text, count = data.get('op'), data.get('text'), data.get('count', 1)
+    cursor = data.get('cursor')
+    pending_id, revision = data.get('pending_id'), data.get('revision')
+    invalid = jsonify(success=False, message='invalid_request'), 400
+    if op not in ('append', 'insert', 'backspace', 'replace', 'clear'):
+        return invalid
+    if cursor is not None and (type(cursor) is not int or cursor < 0):
+        return invalid
+    if op in ('append', 'insert', 'replace'):
+        if not isinstance(text, str) or len(text) > 4000 or (op != 'replace' and not text):
+            return invalid
+        try:
+            text.encode('utf-8')
+        except UnicodeEncodeError:
+            return invalid
+    if op == 'backspace' and (type(count) is not int or not 1 <= count <= 200):
+        return invalid
+    if (pending_id is not None or revision is not None) and not _valid_self_version(pending_id, revision):
+        return invalid
+    with _self_action_lock:
+        controller = self_confirm.controller(get_state())
+        ok, fields = controller.edit_pending(op, text=text, count=count, cursor=cursor,
+                                             pending_id=pending_id, revision=revision)
+        if not ok:
+            return jsonify(success=False, message='stale'), 409
+        _self_action_at = time.monotonic_ns()
+        action_at = _self_action_at
+    new_cursor = fields.pop('cursor')
+    fields.pop('dictation_status', None)
+    fields.pop('dictation_preview', None)
+    return jsonify({'success': True, 'self': fields, 'cursor': new_cursor, 'self_action_at': action_at})
+
+
+@app.route('/api/self-dictation/<any(start,stop,toggle):action>', methods=['POST'])
+def self_dictation_route(action):
+    global _self_action_at
+    from app_state import get_state
+    from main import self_dictation_action
+
+    _, error = _read_self_action()
+    if error:
+        return error
+    state = get_state()
+    callback = getattr(state, 'recognition_callback', None)
+    loop = getattr(state, 'main_loop', None)
+    if (
+        callback is None or state.mode_status.get('self') != 'running'
+        or state.recognition_instance is None or loop is None or not loop.is_running()
+    ):
+        return jsonify(success=False, message='i18n:dictation.selfNotRunning'), 409
+    if state.current_asr_backend == 'custom_audio':
+        return jsonify(success=False, message='i18n:confirm.unsupported'), 409
+    work = self_dictation_action(state, callback, action)
+    try:
+        future = asyncio.run_coroutine_threadsafe(work, loop)
+    except RuntimeError:
+        work.close()
+        return jsonify(success=False, message='i18n:dictation.selfNotRunning'), 409
+    try:
+        fields = future.result(timeout=10)
+    except FutureTimeout:
+        return jsonify(success=False, message='i18n:confirm.error'), 504
+    except FutureCancelled:
+        return jsonify(success=False, message='i18n:dictation.selfNotRunning'), 409
+    if fields is None:
+        return jsonify(success=False, message='i18n:confirm.error'), 409
+    with _self_action_lock:
+        fields = callback.pending_payload()
+        _self_action_at = time.monotonic_ns()
+        action_at = _self_action_at
+    return jsonify({'success': True, 'dictation_status': fields['dictation_status'],
+                    'self': fields, 'self_action_at': action_at})
+
+
+@app.route('/api/self-confirm/<any(confirm,clear,mode):action>', methods=['POST'])
+def self_confirm_route(action):
+    data, error = _read_self_action()
+    if error:
+        return error
+    if action != 'mode':
+        return _pending_action(action, data)
+    enabled = data.get('enabled')
+    if type(enabled) is not bool:
+        return jsonify(success=False, message='invalid_request'), 400
+    from app_state import get_state
+    state = get_state()
+    with _self_config_update():
+        if enabled and not self_confirm.supported(state):
+            return jsonify(success=False, message='unsupported'), 409
+        _set_self_confirm_mode(enabled, state.recognition_callback if state else None)
+        applied_ms = config.bump_config_applied_at_ms()
+    return jsonify(success=True, self_confirm_mode=enabled, config_applied_at_ms=applied_ms)
+
+
+@app.route('/api/self-correction/undo', methods=['POST'])
+def undo_self_correction():
+    data, error = _read_self_action()
+    if error:
+        return error
+    if data.get('target') == 'pending':
+        return _pending_action('undo', data)
+    utterance_id, revision = data.get('utterance_id'), data.get('revision')
+    if not _valid_self_version(utterance_id, revision):
+        return jsonify(success=False, message='invalid_request'), 400
+
+    from app_state import get_state
+    state = get_state()
+    callback = state.recognition_callback if state is not None else None
+    loop = callback.loop if callback is not None else None
+    if loop is None or not loop.is_running():
+        return jsonify(success=False, message='stale'), 409
+    undo = callback.undo_correction(utterance_id, revision)
+    try:
+        future = asyncio.run_coroutine_threadsafe(undo, loop)
+    except RuntimeError:
+        undo.close()
+        return jsonify(success=False, message='stale'), 409
+    try:
+        if not future.result(timeout=3):
+            return jsonify(success=False, message='stale'), 409
+    except FutureTimeout:
+        future.cancel()
+        return jsonify(success=False, message='timeout'), 504
+    return jsonify(success=True)
+
+
+@app.route('/api/vr/spatial-translate', methods=['POST'])
+def vr_spatial_translate():
+    deadline = time.monotonic() + REQUEST_TIMEOUT
+    if not _is_local_same_origin_request():
+        return _spatial_error(SpatialError('invalid_request', 403))
+    if not request.is_json:
+        return _spatial_error(SpatialError('invalid_request', 415))
+
+    from vr_overlay.local_ocr import MAX_BATCH_BLOCKS, MAX_BATCH_CHARS, MAX_BLOCK_CHARS, MAX_BODY_BYTES
+
+    try:
+        if request.content_length is not None and request.content_length > MAX_IMAGE_BODY_BYTES:
+            raise SpatialError('invalid_request', 413)
+        raw = request.stream.read(MAX_IMAGE_BODY_BYTES + 1)
+        if len(raw) > MAX_IMAGE_BODY_BYTES:
+            raise SpatialError('invalid_request', 413)
+        data = json.loads(raw)
+    except SpatialError as exc:
+        return _spatial_error(exc)
+    except RequestEntityTooLarge:
+        return _spatial_error(SpatialError('invalid_request', 413))
+    except BadRequest:
+        return _spatial_error(SpatialError('invalid_request', 400))
+    except (ValueError, RecursionError):
+        return _spatial_error(SpatialError('invalid_request', 413 if len(raw) > MAX_BODY_BYTES else 400))
+    capture_id = data.get('capture_id') if isinstance(data, dict) else None
+    if type(capture_id) is not int or not 0 < capture_id < 2**53:
+        return _spatial_error(SpatialError('invalid_request', 400))
+    if not config.SCREENSHOT_TRANSLATION_ENABLED:
+        return _spatial_error(SpatialError('screenshot_disabled', 409), capture_id)
+
+    image = None
+    blocks = data.get('blocks')
+    try:
+        if 'blocks' in data:
+            if len(raw) > MAX_BODY_BYTES:
+                raise SpatialError('invalid_request', 413)
+            if (any(key in data for key in ('image_b64', 'width', 'height'))
+                    or not isinstance(blocks, list) or not 1 <= len(blocks) <= MAX_BATCH_BLOCKS
+                    or any(not isinstance(block, str) or not 1 <= len(block) <= MAX_BLOCK_CHARS
+                           or not block.strip() for block in blocks)
+                    or sum(map(len, blocks)) > MAX_BATCH_CHARS):
+                raise SpatialError('invalid_request', 400)
+            try:
+                for block in blocks:
+                    block.encode('utf-8')
+            except UnicodeEncodeError:
+                raise SpatialError('invalid_request', 400) from None
+        else:
+            image = _spatial_image(data)
+        future = spatial_runtime.submit(blocks=blocks, image=image, deadline=deadline)
+        try:
+            target, result = future.result(timeout=max(0, deadline - time.monotonic()))
+        except FutureTimeout:
+            future.cancel()
+            raise SpatialError('deadline_exceeded', 504) from None
+    except SpatialError as exc:
+        return _spatial_error(exc, capture_id)
+    except FutureCancelled:
+        return _spatial_error(SpatialError('translator_not_ready', 409), capture_id)
     except Exception:
-        pass
-    return payload
+        return _spatial_error(SpatialError('translation_failed', 502), capture_id)
+    if not config.SCREENSHOT_TRANSLATION_ENABLED:
+        return _spatial_error(SpatialError('screenshot_disabled', 409), capture_id)
+    return jsonify(capture_id=capture_id, target_lang=target, **result)
 
 
-@app.route('/api/screen-translate', methods=['POST'])
-def screen_translate():
-    """屏幕悬浮窗按钮：截一次 VRChat 画面并翻译。"""
-    if _get_service_lifecycle() != 'running' or service_loop is None:
-        return jsonify({'success': False, 'message': '屏幕模式没有启动'}), 409
+def _spatial_image(data):
+    from PIL import Image
+
+    encoded, width, height = data.get('image_b64'), data.get('width'), data.get('height')
+    if not (isinstance(encoded, str) and encoded and type(width) is int and type(height) is int
+            and 0 < width <= 2048 and 0 < height <= 2048 and width * height <= 4_000_000):
+        raise SpatialError('invalid_request', 400)
+    if len(encoded) > ((MAX_JPEG_BYTES + 2) // 3) * 4:
+        raise SpatialError('invalid_request', 413)
     try:
-        from app_state import get_state
-        from screen_translation import request_screen_translation
-        ok, message = request_screen_translation(get_state(), service_loop)
-        return jsonify({'success': ok, 'message': message}), (200 if ok else 409)
-    except Exception as e:
-        return jsonify({'success': False, 'message': str(e)}), 500
+        decoded = base64.b64decode(encoded, validate=True)
+    except (ValueError, binascii.Error):
+        raise SpatialError('invalid_request', 400) from None
+    if len(decoded) > MAX_JPEG_BYTES:
+        raise SpatialError('invalid_request', 413)
+    if base64.b64encode(decoded).decode('ascii') != encoded:
+        raise SpatialError('invalid_request', 400)
+    try:
+        with Image.open(BytesIO(decoded), formats=['JPEG']) as image:
+            if image.format != 'JPEG' or image.size != (width, height):
+                raise ValueError
+            image.load()
+    except (OSError, ValueError, Image.DecompressionBombError):
+        raise SpatialError('invalid_request', 400) from None
+    return encoded, width, height
 
 
+def _spatial_error(error, capture_id=None):
+    if capture_id is not None:
+        app.logger.info('Spatial capture capture_id=%s http_status=%s error_code=%s',
+                        capture_id, error.status, error.code)
+    return jsonify(success=False, error_code=error.code, message=error.code), error.status
+
+
+@app.route('/api/spatial-ocr-provider', methods=['POST'])
+def set_spatial_ocr_provider():
+    if not _is_local_same_origin_request():
+        return _spatial_error(SpatialError('invalid_request', 403))
+    if not request.is_json:
+        return _spatial_error(SpatialError('invalid_request', 415))
+    data = request.get_json(silent=True)
+    provider = data.get('ocr_provider') if isinstance(data, dict) else None
+    if provider not in ('cloud', 'local'):
+        return _spatial_error(SpatialError('invalid_request', 400))
+    with _config_write_lock:
+        config.SPATIAL_OCR_PROVIDER = provider
+        config.bump_config_applied_at_ms()
+        spatial_runtime.invalidate()
+    return jsonify(success=True, ocr_provider=provider)
+
+
+@app.route('/api/spatial-target-language', methods=['POST'])
 @app.route('/api/screen-target-language', methods=['POST'])
-def set_screen_target_language():
-    """屏幕悬浮窗快捷切换译文语言（不影响自我 / 他人）。"""
+def set_spatial_target_language():
+    """切换 VR 空间截图译文语言。"""
     try:
         data = request.json or {}
         lang = canonicalize_output_language(data.get('target_language'))
         if not lang:
             return jsonify({'success': False, 'message': 'target_language is required'}), 400
-        config.SCREEN_TARGET_LANGUAGE = lang
-        applied_ms = config.bump_config_applied_at_ms()
+        with _config_write_lock:
+            config.SPATIAL_TARGET_LANGUAGE = lang
+            applied_ms = config.bump_config_applied_at_ms()
+            spatial_runtime.invalidate()
         return jsonify({
             'success': True,
             'target_language': lang,
@@ -1496,7 +2176,8 @@ def set_target_language():
         if not lang:
             return jsonify({'success': False, 'message': 'target_language is required'}), 400
 
-        config.TARGET_LANGUAGE = lang
+        with _self_config_update():
+            config.TARGET_LANGUAGE = lang
         applied_ms = config.bump_config_applied_at_ms()
 
         # 如果服务正在运行，热加载翻译器
@@ -1546,7 +2227,8 @@ def set_secondary_target_language():
             lang = str(lang).strip()
             if not lang:
                 lang = None
-        config.SECONDARY_TARGET_LANGUAGE = lang
+        with _self_config_update():
+            config.SECONDARY_TARGET_LANGUAGE = lang
         applied_ms = config.bump_config_applied_at_ms()
         try:
             if _get_service_lifecycle() == 'running' and service_loop is not None:
@@ -1607,50 +2289,24 @@ def panel():
 
 @app.route('/api/open-panel', methods=['POST'])
 def open_panel():
-    """打开迷你面板窗口"""
+    """打开迷你面板窗口（默认集成版 unified，兼容 self / others）。"""
     try:
-        # 接收大面板传来的 API Keys，仅写入进程内运行配置
         data = request.json or {}
         api_keys = data.get('api_keys', {})
-        floating_mode = bool(data.get('floating_mode', False))
-        quick_language_settings = data.get('quick_language_settings') or {}
-        update_runtime_credentials(api_keys)
-
-        quick_lang_defaults = ['en', 'zh-CN', 'ja', 'ko']
-        raw_quick_langs = quick_language_settings.get('languages')
-        panel_quick_langs = []
-        for index, fallback in enumerate(quick_lang_defaults):
-            value = fallback
-            if isinstance(raw_quick_langs, list) and index < len(raw_quick_langs):
-                candidate = str(raw_quick_langs[index]).strip()
-                if candidate:
-                    value = candidate
-            panel_quick_langs.append(value)
-
-        raw_quick_lang_enabled = quick_language_settings.get('enabled', True)
-        if isinstance(raw_quick_lang_enabled, str):
-            quick_lang_enabled = raw_quick_lang_enabled.strip().lower() not in {'', '0', 'false', 'no', 'off'}
-        else:
-            quick_lang_enabled = bool(raw_quick_lang_enabled)
-
-        from panel_launcher import PANEL_WINDOW_Y, launch_panel
-        role = str(data.get("role") or "self").strip().lower()
-        if role not in {"self", "others", "screen"}:
-            role = "self"
-        window_y = PANEL_WINDOW_Y[role]
-        ok = launch_panel(
-            floating_mode=floating_mode,
-            reverse_enabled=bool(getattr(config, 'ENABLE_REVERSE_TRANSLATION', False)) if role == "self" else False,
-            panel_width=int(getattr(config, 'PANEL_WIDTH', 600)),
-            quick_lang_enabled=quick_lang_enabled,
-            quick_langs=panel_quick_langs,
-            role=role,
-            window_x=80,
-            window_y=window_y,
-        )
+        with _config_write_lock, _self_config_update():
+            update_runtime_credentials(api_keys)
+        ok, role = _launch_desktop_panel_from_options(data)
         if not ok:
             return jsonify({"success": False, "error": "启动面板进程失败"}), 500
-        return jsonify({"success": True})
+        with _config_write_lock:
+            config.DESKTOP_OVERLAY_ENABLED = True
+            applied_ms = config.bump_config_applied_at_ms()
+        return jsonify({
+            "success": True,
+            "enabled": True,
+            "role": role,
+            "config_applied_at_ms": applied_ms,
+        })
     except Exception as e:
         return jsonify({"success": False, "error": str(e)}), 500
 
@@ -1659,21 +2315,97 @@ def open_panel():
 def panel_status_route():
     """查询迷你面板进程状态。"""
     try:
-        from panel_launcher import has_running_panel, panel_count
-        return jsonify({'success': True, 'running': has_running_panel(), 'count': panel_count()})
+        from panel_launcher import has_running_panel, panel_count, running_roles
+        return jsonify({
+            'success': True,
+            'running': has_running_panel(),
+            'count': panel_count(),
+            'roles': sorted(running_roles()),
+            'enabled': _desktop_overlay_enabled(),
+        })
     except Exception as exc:
         return jsonify({'success': False, 'message': str(exc)}), 500
 
 
+@app.route('/api/close-panel', methods=['POST'])
 @app.route('/api/panel-close', methods=['POST'])
 def panel_close_route():
-    """关闭所有迷你面板进程。"""
+    """关闭指定角色或全部桌面悬浮窗进程。"""
     try:
-        from panel_launcher import close_all_panels
-        closed = close_all_panels()
-        return jsonify({'success': True, 'closed': closed})
+        data = request.get_json(silent=True) or {}
+        role = str(data.get('role') or '').strip().lower() if isinstance(data, dict) else ''
+        from panel_launcher import close_all_panels, close_panel, has_running_panel
+        if role in {'self', 'others'}:
+            closed = 1 if close_panel(role) else 0
+        else:
+            closed = close_all_panels()
+        still_running = has_running_panel()
+        with _config_write_lock:
+            if not still_running or role in {'', 'unified'}:
+                config.DESKTOP_OVERLAY_ENABLED = False
+            applied_ms = config.bump_config_applied_at_ms()
+        return jsonify({
+            'success': True,
+            'closed': closed,
+            'enabled': _desktop_overlay_enabled(),
+            'config_applied_at_ms': applied_ms,
+        })
     except Exception as exc:
         return jsonify({'success': False, 'message': str(exc)}), 500
+
+
+@app.route('/api/desktop/snip', methods=['POST'])
+def desktop_snip_route():
+    """触发桌面端拉框选区截屏翻译（调用原生 Qt 选区窗口）。"""
+    if not bool(getattr(config, 'SCREENSHOT_TRANSLATION_ENABLED', True)):
+        return jsonify({'success': False, 'message': '截屏翻译开关已关闭'}), 409
+    handler = _desktop_snip_handler
+    if not callable(handler):
+        return jsonify({'success': False, 'message': '当前未运行桌面原生界面，无法拉框截图'}), 503
+    try:
+        ok = handler()
+        if ok is False:
+            return jsonify({'success': False, 'message': '截图选区未能启动'}), 500
+        return jsonify({'success': True})
+    except Exception as exc:
+        return jsonify({'success': False, 'message': str(exc)}), 500
+
+
+@app.route('/api/desktop/snip-translate', methods=['POST'])
+def desktop_snip_translate_route():
+    """直接对裁剪后的桌面选区图像执行云/本地 OCR 与原位翻译。"""
+    if not bool(getattr(config, 'SCREENSHOT_TRANSLATION_ENABLED', True)):
+        return jsonify({'success': False, 'error_code': 'disabled', 'message': '截屏翻译开关已关闭'}), 409
+    data = request.get_json(silent=True) or {}
+    image_b64 = str(data.get('image_b64') or '').strip()
+    if not image_b64:
+        return jsonify({'success': False, 'error_code': 'invalid_image', 'message': '缺少图像数据'}), 400
+    try:
+        import base64
+        from io import BytesIO
+        from PIL import Image
+        from desktop_snip import translate_desktop_snip
+
+        raw = base64.b64decode(image_b64, validate=True)
+        if len(raw) > 4 * 1024 * 1024:
+            return jsonify({'success': False, 'error_code': 'image_too_large', 'message': '图像过大'}), 413
+        img = Image.open(BytesIO(raw)).convert('RGB')
+        result = translate_desktop_snip(img, spatial_runtime)
+        status_code = 200 if result.get('success') else 502
+        return jsonify(result), status_code
+    except Exception as exc:
+        return jsonify({'success': False, 'error_code': 'invalid_image', 'message': str(exc)}), 400
+
+
+@app.route('/api/audio/mic-level', methods=['GET'])
+def mic_level_route():
+    from app_state import get_state
+    from audio_preprocess import idle_mic_meter
+
+    processor = None
+    if _snapshot_mode_status().get('self') == 'running':
+        processor = getattr(get_state(), 'audio_processor', None)
+    return jsonify(processor.meter_snapshot() if processor is not None else idle_mic_meter())
 
 
 @app.route('/api/audio/input-devices', methods=['GET'])
@@ -1749,14 +2481,11 @@ def stop_service():
 
         still_alive = bool(service_thread and service_thread.is_alive())
         if still_alive:
-            # 线程仍存活（可能卡在网络/初始化），强制标记为 stopped
-            _set_service_status(lifecycle='stopped', recognition_active=False)
-            stop_event = None
             return jsonify({
                 'success': True,
-                'message_id': 'msg.serviceStopped',
-                'message': '服务已停止',
-                'lifecycle': 'stopped',
+                'message_id': 'msg.serviceStopping',
+                'message': '服务正在停止',
+                'lifecycle': 'stopping',
             })
 
         _set_service_status(lifecycle='stopped', recognition_active=False)
@@ -1791,6 +2520,10 @@ def restart_service():
     try:
         # 从 main 模块获取最新的 stop_event
         import main
+        from app_state import get_state
+        state = get_state()
+        keep_service_warm = bool(getattr(state, 'keep_alive_when_all_stopped', False))
+        modes = tuple(mode for mode in SERVICE_MODES if getattr(state, f'{mode}_enabled', False))
         _request_translator_context_clear()
         _set_service_status(lifecycle='stopping', recognition_active=False)
         current_stop_event = main.stop_event
@@ -1803,16 +2536,9 @@ def restart_service():
             service_thread.join(timeout=10)
         
         stop_event = None
-        backend = _sanitize_preferred_backend(config.PREFERRED_ASR_BACKEND)
-        _set_service_status(
-            lifecycle='starting',
-            recognition_active=False,
-            backend=backend,
-        )
-        
-        # 再启动
-        service_thread = threading.Thread(target=run_service_async, daemon=True)
-        service_thread.start()
+        if service_thread and service_thread.is_alive():
+            return jsonify(success=False, lifecycle='stopping', message='服务正在停止，请稍后再试'), 409
+        _start_service_thread(modes, keep_service_warm=keep_service_warm)
 
         return jsonify({
             'success': True,
@@ -1947,10 +2673,6 @@ def import_presets_route():
         return jsonify({'success': False, 'message': str(exc)}), 500
 
 
-# 测图像识别用的那张小图上写的字
-API_TEST_IMAGE_TEXT = 'GANLAN 2468'
-
-
 def _api_test_silent_wav(seconds: float = 0.5, rate: int = 16000) -> bytes:
     import io
     import wave
@@ -1963,33 +2685,60 @@ def _api_test_silent_wav(seconds: float = 0.5, rate: int = 16000) -> bytes:
     return out.getvalue()
 
 
-def _api_test_image_data_url() -> str:
-    import base64
-    import io
-    from PIL import Image, ImageDraw, ImageFont
-    image = Image.new('RGB', (420, 110), 'white')
+def _test_spatial_ocr(body):
+    deadline = time.monotonic() + REQUEST_TIMEOUT
+    overrides = {}
+    for field, name in (('base_url', 'base_url'), ('model', 'model'), ('api_key', 'key'),
+                        ('dashscope_key', 'dashscope_key'), ('mode', 'mode')):
+        if field in body:
+            if not isinstance(body[field], str):
+                return _spatial_error(SpatialError('invalid_request', 400))
+            overrides[name] = body[field]
+    reply, box_count, status = '', 0, None
+    error_code = None
     try:
-        font = ImageFont.truetype('arial.ttf', 52)
-    except OSError:
-        font = ImageFont.load_default(size=52)
-    ImageDraw.Draw(image).text((22, 24), API_TEST_IMAGE_TEXT, fill='black', font=font)
-    out = io.BytesIO()
-    image.save(out, format='PNG')
-    return 'data:image/png;base64,' + base64.b64encode(out.getvalue()).decode('ascii')
+        future = spatial_runtime.submit_probe(overrides, deadline)
+        try:
+            status, items = future.result(timeout=max(0, deadline - time.monotonic()))
+        except FutureTimeout:
+            future.cancel()
+            raise SpatialError('deadline_exceeded', 504) from None
+        box_count = sum(item.quad is not None for item in items)
+        combined = ' '.join(item.text for item in items)
+        if OCR_PROBE_TEXT.replace(' ', '') in ''.join(combined.upper().split()):
+            reply = OCR_PROBE_TEXT
+        else:
+            error_code = 'ocr_probe_mismatch'
+    except SpatialError as exc:
+        status, error_code = exc.upstream_status, exc.code
+    except Exception:
+        error_code = 'ocr_upstream_failed'
+    return jsonify(
+        success=error_code is None, kind='ocr', status_code=status, reply=reply,
+        expected=OCR_PROBE_TEXT, has_boxes=bool(box_count), box_count=box_count,
+        error_code=error_code,
+    )
 
 
 @app.route('/api/custom-api/test', methods=['POST'])
 def test_custom_api_route():
     """测「API 配置」里一项接口能不能用。
 
-    kind=asr：发半秒静音到 /audio/transcriptions（以前也发 /chat/completions，Whisper 模型必然报错）；
-    kind=ocr：发一张写着 API_TEST_IMAGE_TEXT 的小图，返回模型认出的字；其余（llm）：发一句 ping。
+    kind=asr：发半秒静音到 /audio/transcriptions（以前也发 /chat/completions，Whisper 模型必然报错）；kind=llm：发一句 ping。
     """
     if not _same_origin_request():
         return jsonify({'success': False, 'message': 'forbidden'}), 403
     try:
         body = request.get_json(force=True, silent=True) or {}
+        if not isinstance(body, dict):
+            return jsonify(success=False, message='invalid_request'), 400
         kind = str(body.get('kind') or 'llm').strip().lower()
+        if kind == 'ocr':
+            if not _is_local_same_origin_request():
+                return _spatial_error(SpatialError('invalid_request', 403))
+            return _test_spatial_ocr(body)
+        if kind not in ('asr', 'llm'):
+            return jsonify(success=False, message='unsupported API test kind'), 400
         base_url = (body.get('base_url') or '').strip()
         api_key = (body.get('api_key') or '').strip()
         model = (body.get('model') or '').strip()
@@ -1998,11 +2747,9 @@ def test_custom_api_route():
 
         import requests
         from proxy_detector import refresh_system_proxy_env
-        from openai_compat_client import OpenAICompatClientBase
         refresh_system_proxy_env()
         base = base_url.rstrip('/')
         auth = {'Authorization': f'Bearer {api_key}'}
-        reply = ''
         realtime = False
         if kind == 'asr':
             from speech_recognizers.custom_openai_speech_recognizer import (
@@ -2025,20 +2772,6 @@ def test_custom_api_route():
             if not realtime and (resp is None or resp.status_code == 404):
                 # 百炼兼容模式等没有 /audio/transcriptions：和识别时一样改走 /chat/completions 的音频输入
                 resp, _ = transcribe_via_chat(base, api_key, model, _api_test_silent_wav(), timeout=20)
-        elif kind == 'ocr':
-            resp = requests.post(
-                base + '/chat/completions',
-                headers={**auth, 'Content-Type': 'application/json'},
-                json={
-                    'model': model,
-                    'messages': [{'role': 'user', 'content': [
-                        {'type': 'image_url', 'image_url': {'url': _api_test_image_data_url()}},
-                        {'type': 'text', 'text': 'Read the text in this image. Reply with the text only.'},
-                    ]}],
-                    'max_tokens': 40,
-                },
-                timeout=40,
-            )
         else:
             resp = requests.post(
                 base + '/chat/completions',
@@ -2051,22 +2784,11 @@ def test_custom_api_route():
                 timeout=10,
             )
         ok = resp.status_code < 400
-        if ok and kind == 'ocr':
-            try:
-                message = (resp.json().get('choices') or [{}])[0].get('message') or {}
-                content = message.get('content') or ''
-                if isinstance(content, list):
-                    content = ' '.join(str(part.get('text') or '') for part in content if isinstance(part, dict))
-                reply = ' '.join(OpenAICompatClientBase.clean_response(str(content)).split())[:120]
-            except Exception:
-                reply = ''
         return jsonify({
             'success': ok,
             'kind': kind,
             'realtime': realtime,
             'status_code': resp.status_code,
-            'reply': reply,
-            'expected': API_TEST_IMAGE_TEXT if kind == 'ocr' else '',
             'snippet': '' if ok else (resp.text or '')[:200],
         })
     except Exception as exc:
@@ -2098,6 +2820,9 @@ def vrchat_mic_status_route():
         status = get_mic_status(user_assumed_open=user_open, has_user_override=has_override,
                                 pushed_mute_self=_osc_manager.last_mute_value)
         data = status.to_dict()
+        data['sync_vrc_mic_state'] = data['enable_mic_control'] = bool(config.SYNC_VRC_MIC_STATE)
+        if not config.SYNC_VRC_MIC_STATE:
+            live_open, live_detail = True, ''
         if live_open is not None:
             data['live_open'] = live_open
         if live_detail:
@@ -2122,21 +2847,36 @@ def vrchat_mic_status_route():
 @app.route('/api/vrchat/mic-setting', methods=['POST'])
 def vrchat_mic_setting_route():
     """更新 VRChat 麦克风检测设置。"""
+    body = request.get_json(silent=True)
+    if not isinstance(body, dict):
+        return jsonify(success=False, message='Expected a JSON object'), 400
     try:
-        body = request.get_json(force=True, silent=True) or {}
-        if 'detection_enabled' in body:
-            config.VRCHAT_MIC_DETECTION_ENABLED = bool(body['detection_enabled'])
-        if 'user_open' in body:
-            v = body['user_open']
-            config.VRCHAT_MIC_USER_OPEN = True if v is True else (False if v is False else None)
-        config.bump_config_applied_at_ms()
+        with _config_write_lock:
+            sync = _mic_sync_setting(body, {})
+            before = (config.SYNC_VRC_MIC_STATE, config.VRCHAT_MIC_DETECTION_ENABLED, config.VRCHAT_MIC_USER_OPEN)
+            config.set_vrc_mic_sync(sync)
+            if 'detection_enabled' in body:
+                config.VRCHAT_MIC_DETECTION_ENABLED = bool(body['detection_enabled'])
+            if 'user_open' in body:
+                v = body['user_open']
+                config.VRCHAT_MIC_USER_OPEN = v if type(v) is bool else None
+            after = (sync, config.VRCHAT_MIC_DETECTION_ENABLED, config.VRCHAT_MIC_USER_OPEN)
+            config.bump_config_applied_at_ms()
+            if before != after and _get_service_lifecycle() == 'running':
+                import main as main_module
+                main_module.submit_runtime_action(main_module.apply_vrc_mic_sync)
         return jsonify({
             'success': True,
+            'sync_vrc_mic_state': sync,
+            'enable_mic_control': sync,
+            'config_applied_at_ms': config.CONFIG_APPLIED_AT_MS,
             'detection_enabled': bool(config.VRCHAT_MIC_DETECTION_ENABLED),
             'user_open': config.VRCHAT_MIC_USER_OPEN,
         })
-    except Exception as exc:
-        return jsonify({'success': False, 'message': str(exc)}), 500
+    except ValueError as exc:
+        return jsonify({'success': False, 'message': str(exc)}), 400
+    except Exception:
+        return jsonify({'success': False, 'message': '无法更新 VRChat 麦克风同步'}), 503
 
 
 @app.route('/api/logs', methods=['GET'])
@@ -2171,11 +2911,138 @@ def _normalize_display_mode(value) -> str:
     return 'vr' if str(value or '').strip().lower() == 'vr' else 'desktop'
 
 
+def _desktop_overlay_enabled() -> bool:
+    return bool(getattr(config, 'DESKTOP_OVERLAY_ENABLED', True))
+
+
+def _vr_overlay_enabled() -> bool:
+    return bool(getattr(config, 'VR_OVERLAY_ENABLED', True))
+
+
+_desktop_snip_handler = None
+_desktop_hotkey_handler = None
+_startup_overlays_lock = threading.Lock()
+_startup_overlays_done = False
+
+
+def set_desktop_snip_handler(handler) -> None:
+    global _desktop_snip_handler
+    _desktop_snip_handler = handler
+
+
+def set_desktop_hotkey_handler(handler) -> None:
+    global _desktop_hotkey_handler
+    _desktop_hotkey_handler = handler
+
+
+def _notify_desktop_hotkey_changed(hotkey: str) -> None:
+    handler = _desktop_hotkey_handler
+    if callable(handler):
+        try:
+            handler(hotkey)
+        except Exception as exc:
+            print(f'[desktop-snip] 更新热键失败: {exc!r}')
+
+
+def _parse_panel_launch_options(data: dict) -> dict:
+    data = data if isinstance(data, dict) else {}
+    floating_mode = bool(data.get('floating_mode', True))
+    quick_language_settings = data.get('quick_language_settings') or {}
+    quick_lang_defaults = ['en', 'zh-CN', 'ja', 'ko']
+    raw_quick_langs = quick_language_settings.get('languages')
+    panel_quick_langs = []
+    for index, fallback in enumerate(quick_lang_defaults):
+        value = fallback
+        if isinstance(raw_quick_langs, list) and index < len(raw_quick_langs):
+            candidate = str(raw_quick_langs[index]).strip()
+            if candidate:
+                value = candidate
+        panel_quick_langs.append(value)
+
+    raw_quick_lang_enabled = quick_language_settings.get('enabled', True)
+    if isinstance(raw_quick_lang_enabled, str):
+        quick_lang_enabled = raw_quick_lang_enabled.strip().lower() not in {'', '0', 'false', 'no', 'off'}
+    else:
+        quick_lang_enabled = bool(raw_quick_lang_enabled)
+
+    role = str(data.get('role') or 'unified').strip().lower()
+    if role not in {'unified', 'self', 'others'}:
+        role = 'unified'
+    return {
+        'floating_mode': floating_mode,
+        'quick_lang_enabled': quick_lang_enabled,
+        'quick_langs': panel_quick_langs,
+        'role': role,
+    }
+
+
+def _launch_desktop_panel_from_options(data: dict) -> tuple[bool, str]:
+    from panel_launcher import PANEL_WINDOW_Y, launch_panel
+    opts = _parse_panel_launch_options(data)
+    role = opts['role']
+    ok = launch_panel(
+        floating_mode=opts['floating_mode'],
+        reverse_enabled=bool(getattr(config, 'ENABLE_REVERSE_TRANSLATION', False)) if role in {'unified', 'self'} else False,
+        panel_width=int(getattr(config, 'PANEL_WIDTH', 600)),
+        quick_lang_enabled=opts['quick_lang_enabled'],
+        quick_langs=opts['quick_langs'],
+        role=role,
+        window_x=80,
+        window_y=PANEL_WINDOW_Y[role],
+    )
+    return bool(ok), role
+
+
+def _ensure_vr_overlay_launched() -> dict:
+    """安全拉起 VR 附属程序（--manual：绝不主动启动 SteamVR）。"""
+    import subprocess
+    import vr_bridge
+    if vr_bridge.overlay_status()['connected']:
+        return {'success': True, 'already_running': True, 'message': 'VR 附属程序已在运行'}
+    command = _vr_overlay_command()
+    if not os.path.exists(command[-1]):
+        return {'success': False, 'message': f'找不到 {command[-1]}'}
+    cwd = os.path.dirname(command[0]) if getattr(sys, 'frozen', False) else PROJECT_ROOT_FOR_VR
+    try:
+        flags = 0x00000008 | 0x00000200  # DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP
+        subprocess.Popen(command + ['--manual'], cwd=cwd, creationflags=flags, close_fds=True)
+    except Exception as exc:
+        return {'success': False, 'message': f'启动失败: {exc}'}
+    return {'success': True, 'launched': True, 'message': '已启动 VR 附属程序；SteamVR 没开时它会等 SteamVR 启动'}
+
+
+def _auto_launch_startup_overlays(panel_options: dict, *, force: bool = False) -> dict:
+    """应用启动同步完成后，自动同时开启桌面集成悬浮窗与 VR 内悬浮窗（默认双开）。"""
+    global _startup_overlays_done
+    if not force and os.environ.get('PYTEST_CURRENT_TEST'):
+        return {'skipped': True}
+    with _startup_overlays_lock:
+        if not force and _startup_overlays_done:
+            return {'already_done': True}
+        _startup_overlays_done = True
+    launched = {'desktop': False, 'vr': False}
+    if _desktop_overlay_enabled():
+        try:
+            from panel_launcher import has_running_panel
+            if not has_running_panel():
+                ok, _ = _launch_desktop_panel_from_options(panel_options)
+                launched['desktop'] = ok
+        except Exception as exc:
+            print(f'[startup] 自动开启桌面悬浮窗失败: {exc!r}')
+    if _vr_overlay_enabled():
+        try:
+            res = _ensure_vr_overlay_launched()
+            launched['vr'] = bool(res.get('success'))
+        except Exception as exc:
+            print(f'[startup] 自动开启 VR 悬浮窗失败: {exc!r}')
+    return launched
+
+
 # 给 VR 附属程序的命令（现在只有「手腕卡片显示什么」）。跟着状态一起推，附属程序按 seq 只做一次；
 # seq 用毫秒时间，主程序重启后也比附属程序记下的大。只推最近 VR_COMMAND_TTL 秒的。
 VR_COMMAND_TTL = 15.0
 VR_WRIST_SIDES = ('left', 'right', 'both')
-VR_WRIST_CONTENTS = ('others', 'self', 'screen', 'off')
+VR_WRIST_CONTENTS = ('others', 'self', 'off')
 _vr_commands: list = []
 _vr_commands_lock = threading.Lock()
 
@@ -2200,7 +3067,7 @@ def _recent_vr_commands() -> list:
 
 @app.route('/api/vr/wrist', methods=['POST'])
 def vr_wrist_route():
-    """设置 VR 手腕卡片显示什么（语音控制插件用）：{"side": left/right/both, "content": others/self/screen/off}。"""
+    """设置 VR 手腕卡片显示什么（语音控制插件用）：{"side": left/right/both, "content": others/self/off}。"""
     if not _same_origin_request():
         return jsonify({'success': False, 'message': 'forbidden'}), 403
     data = request.get_json(silent=True) or {}
@@ -2221,16 +3088,24 @@ def vr_wrist_route():
 
 def _vr_payload() -> dict:
     """推给 VR 附属程序的完整状态（vr_bridge 每 150ms 取一次）。"""
+    with _config_write_lock:
+        vr_enabled = _vr_overlay_enabled()
+        applied_ms = config.CONFIG_APPLIED_AT_MS
     import sys as _sys
     m = _sys.modules.get('main')
-    self_state = dict(getattr(m, 'subtitles_state', None) or {}) if m else {}
+    self_state = (
+        getattr(m, '_compat_subtitles_state', lambda: getattr(m, 'subtitles_state', {}))().copy()
+        if m else {}
+    )
     others_state = dict(getattr(m, 'others_subtitles_state', None) or {}) if m else {}
     mic_open = None
+    app_state = None
     try:
         from app_state import get_state
         app_state = get_state()
         if app_state is not None:
             mic_open = getattr(app_state, 'vrchat_mic_open', None)
+            others_state = getattr(app_state, 'others_subtitles_state', others_state)
     except Exception:
         pass
     others_lines = []
@@ -2242,18 +3117,28 @@ def _vr_payload() -> dict:
             'translated': item.get('translated', ''),
             'ts': item.get('ts'),   # VR 附属程序靠它攒历史（手腕卡片能往回翻）
         })
+    with _self_action_lock:
+        confirmation = self_confirm.payload(app_state)
+        action_at = _self_action_at
     return {
+        **confirmation,
+        **_toggle_status(app_state),
+        'self_action_at': action_at,
+        'config_applied_at_ms': applied_ms,
         'v': 1,
         'ui_language': __import__('ui_locale').current_ui_language(),
         'display_mode': _normalize_display_mode(getattr(config, 'DISPLAY_MODE', 'desktop')),
+        'vr_overlay_enabled': vr_enabled,
         'lifecycle': _get_service_lifecycle(),
         'modes': _snapshot_mode_status(),
         'self': {
+            **confirmation['self'],
             'original': self_state.get('original', ''),
             'translated': self_state.get('translated', ''),
             'ongoing': bool(self_state.get('ongoing', False)),
             'target_language': config.TARGET_LANGUAGE,
-            'mic_open': mic_open,
+            'mic_open': mic_open if config.SYNC_VRC_MIC_STATE else True,
+            'reverse_translated': self_state.get('reverse_translated', ''),
         },
         'others': {
             'lines': others_lines,
@@ -2264,7 +3149,7 @@ def _vr_payload() -> dict:
                 or 'zh-CN'
             ),
         },
-        'screen': _screen_payload(),
+        'spatial': _spatial_payload(),
         'commands': _recent_vr_commands(),
     }
 
@@ -2291,13 +3176,14 @@ def _pythonw_executable() -> str:
 
 @app.route('/api/display-mode', methods=['POST'])
 def set_display_mode_route():
-    """切换桌面 / VR。切到 VR 时关掉桌面悬浮窗。"""
+    """保留旧版显示方式，按请求关闭桌面悬浮窗。"""
     data = request.json or {}
     mode = _normalize_display_mode(data.get('mode'))
-    config.DISPLAY_MODE = mode
-    applied_ms = config.bump_config_applied_at_ms()
+    with _config_write_lock:
+        config.DISPLAY_MODE = mode
+        applied_ms = config.bump_config_applied_at_ms()
     closed = 0
-    if mode == 'vr' and data.get('close_panels', True):
+    if mode == 'vr' and data.get('close_panels') is True:
         try:
             from panel_launcher import close_all_panels
             closed = close_all_panels()
@@ -2307,16 +3193,43 @@ def set_display_mode_route():
                     'config_applied_at_ms': applied_ms})
 
 
+@app.route('/api/vr/overlay-enabled', methods=['GET', 'POST'])
+def vr_overlay_enabled_route():
+    if request.method == 'POST':
+        if not _same_origin_request():
+            return jsonify(success=False, message='forbidden'), 403
+        body = request.get_json(silent=True)
+        if not isinstance(body, dict) or type(body.get('enabled')) is not bool:
+            return jsonify(success=False, message='enabled must be a boolean'), 400
+    should_launch = False
+    with _config_write_lock:
+        if request.method == 'POST':
+            config.VR_OVERLAY_ENABLED = body['enabled']
+            config.bump_config_applied_at_ms()
+            should_launch = bool(body['enabled'])
+        payload = {
+            'success': True,
+            'enabled': _vr_overlay_enabled(),
+            'config_applied_at_ms': config.CONFIG_APPLIED_AT_MS,
+        }
+    if should_launch and not os.environ.get('PYTEST_CURRENT_TEST'):
+        _ensure_vr_overlay_launched()
+    return jsonify(payload)
+
+
 @app.route('/api/vr/hello', methods=['POST'])
 def vr_hello_route():
-    """VR 附属程序每 2 秒报到一次，顺便拿主程序的显示方式。"""
+    """VR 附属程序每 2 秒报到一次，也能在 UDP 停止时拿到开关状态。"""
     import vr_bridge
     vr_bridge.mark_overlay_seen(request.get_json(silent=True) or {})
-    return jsonify({
-        'success': True,
-        'display_mode': _normalize_display_mode(getattr(config, 'DISPLAY_MODE', 'desktop')),
-        'udp_port': int(getattr(config, 'VR_OVERLAY_UDP_PORT', 5012)),
-    })
+    with _config_write_lock:
+        return jsonify({
+            'success': True,
+            'display_mode': _normalize_display_mode(getattr(config, 'DISPLAY_MODE', 'desktop')),
+            'vr_overlay_enabled': _vr_overlay_enabled(),
+            'config_applied_at_ms': config.CONFIG_APPLIED_AT_MS,
+            'udp_port': int(getattr(config, 'VR_OVERLAY_UDP_PORT', 5012)),
+        })
 
 
 @app.route('/api/vr/status', methods=['GET'])
@@ -2324,6 +3237,7 @@ def vr_status_route():
     import vr_bridge
     status = vr_bridge.overlay_status()
     status['display_mode'] = _normalize_display_mode(getattr(config, 'DISPLAY_MODE', 'desktop'))
+    status['vr_overlay_enabled'] = _vr_overlay_enabled()
     try:
         if getattr(sys, 'frozen', False):
             status['openvr_installed'] = os.path.exists(_vr_overlay_command()[0])
@@ -2338,20 +3252,61 @@ def vr_status_route():
 @app.route('/api/vr/launch', methods=['POST'])
 def vr_launch_route():
     """手动启动 VR 附属程序（第一次用它把自己注册进 SteamVR，之后 SteamVR 会自动启动）。"""
-    import subprocess
-    import vr_bridge
-    if vr_bridge.overlay_status()['connected']:
-        return jsonify({'success': True, 'already_running': True, 'message': 'VR 附属程序已在运行'})
-    command = _vr_overlay_command()
-    if not os.path.exists(command[-1]):
-        return jsonify({'success': False, 'message': f'找不到 {command[-1]}'}), 500
-    cwd = os.path.dirname(command[0]) if getattr(sys, 'frozen', False) else PROJECT_ROOT_FOR_VR
+    result = _ensure_vr_overlay_launched()
+    return jsonify(result), (200 if result.get('success') else 500)
+
+
+@app.get('/api/vr/lexicon/stats')
+def vr_lexicon_stats_route():
+    from vr_overlay.user_lexicon import UserLexiconStore
+
+    return jsonify(UserLexiconStore().stats())
+
+
+@app.post('/api/vr/lexicon/import')
+def vr_lexicon_import_route():
+    from werkzeug.exceptions import RequestEntityTooLarge
+    from vr_overlay.user_lexicon import UserLexiconStore
+
     try:
-        flags = 0x00000008 | 0x00000200  # DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP
-        subprocess.Popen(command + ['--manual'], cwd=cwd, creationflags=flags, close_fds=True)
-    except Exception as e:
-        return jsonify({'success': False, 'message': f'启动失败: {e}'}), 500
-    return jsonify({'success': True, 'message': '已启动 VR 附属程序；SteamVR 没开时它会等 SteamVR 启动'})
+        if request.is_json:
+            payload = request.get_json(silent=True)
+            if (not isinstance(payload, dict) or not isinstance(payload.get('text'), str)
+                    or not isinstance(payload.get('filename', ''), str)):
+                raise ValueError('Expected JSON with text and optional filename')
+            data, filename = payload['text'].encode('utf-8'), payload.get('filename', '')
+        else:
+            file = request.files.get('file')
+            if file is None:
+                raise ValueError('Expected a dictionary file')
+            data, filename = file.read(_VR_LEXICON_MAX_FILE_SIZE + 1), file.filename or ''
+        if len(data) > _VR_LEXICON_MAX_FILE_SIZE:
+            raise RequestEntityTooLarge()
+        if not data:
+            raise ValueError('The dictionary file is empty')
+        result = UserLexiconStore().import_bytes(data, filename)
+        return jsonify(success=True, **result)
+    except RequestEntityTooLarge:
+        return jsonify(success=False, message='Dictionary upload exceeds 32 MB'), 413
+    except ValueError as error:
+        return jsonify(success=False, message=str(error)), 400
+    except OSError:
+        return jsonify(success=False, message='Unable to save the VR keyboard dictionary'), 500
+
+
+@app.post('/api/vr/lexicon/clear')
+def vr_lexicon_clear_route():
+    from vr_overlay.user_lexicon import UserLexiconStore
+
+    try:
+        payload = request.get_json(silent=True) if request.is_json else {}
+        if not isinstance(payload, dict):
+            raise ValueError('Expected a JSON object')
+        return jsonify(success=True, **UserLexiconStore().clear(payload.get('source', 'all')))
+    except ValueError as error:
+        return jsonify(success=False, message=str(error)), 400
+    except OSError:
+        return jsonify(success=False, message='Unable to clear the VR keyboard dictionary'), 500
 
 
 # ---------- 「词语设置」页 ----------
@@ -2501,7 +3456,7 @@ def analyze_logs_route():
         return jsonify({'success': False, 'message': 'forbidden'}), 403
     body = request.get_json(silent=True) or {}
     keys_filled = body.get('keys_filled') if isinstance(body.get('keys_filled'), dict) else {}
-    needs = [n for n in (body.get('needs') or []) if n in ('asr', 'llm', 'ocr')] or ['asr', 'llm']
+    needs = [n for n in (body.get('needs') or []) if n in ('asr', 'llm')] or ['asr', 'llm']
     lines = log_tools.log_lines()
     findings = log_tools.analyze_rules(lines, keys_filled={k: bool(v) for k, v in keys_filled.items()}, needs=needs)
     llm = body.get('llm') if isinstance(body.get('llm'), dict) else {}
@@ -2841,9 +3796,6 @@ def _ensure_vr_bridge() -> None:
         print(f'[VR] 推送线程启动失败: {e}')
 
 
-_ensure_vr_bridge()
-
-
 def control_port_in_use(port: int = 5001) -> bool:
     """5001 上已经有服务在听（另一个甘岚翻译）。
 
@@ -2867,4 +3819,5 @@ if __name__ == '__main__':
     print('访问 http://localhost:5001 打开控制面板')
     print('按 Ctrl+C 退出')
     print('='*60)
-    app.run(host='0.0.0.0', port=5001, debug=False)
+    _ensure_vr_bridge()
+    app.run(host='127.0.0.1', port=5001, debug=False)

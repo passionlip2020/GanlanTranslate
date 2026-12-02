@@ -5,10 +5,10 @@ import json
 import re
 from typing import List
 
-MODES = ('self', 'others', 'screen')
-TARGETS = ('main', 'secondary', 'others', 'screen')
+MODES = ('self', 'others')
+TARGETS = ('main', 'secondary', 'others', 'spatial')
 SIDES = ('left', 'right', 'both')
-CONTENTS = ('others', 'self', 'screen', 'off')
+CONTENTS = ('others', 'self', 'off')
 _LANG_CODE = re.compile(r'[A-Za-z]{2,3}(?:-[A-Za-z0-9]{2,8})*')
 
 SYSTEM_PROMPT = """You turn a spoken request into commands for "Ganlan Translate", a VRChat translation app.
@@ -18,16 +18,13 @@ Use an empty list when the request is not one of the supported commands (small t
 
 Supported commands:
 - {{"action": "start", "modes": [...]}} start modes. Modes: "self" (translate what I say and send it to the VRChat chatbox),
-  "others" (translate what other players say), "screen" (screen translation mode). "Everything" / "all features" = all three.
+  "others" (translate what other players say). "Everything" / "all features" = both modes.
 - {{"action": "stop", "modes": [...]}} stop modes.
-- {{"action": "screen_translate"}} capture the game screen once and translate the text on it.
-  Add "language": "<code>" when the request names the language to translate the screen into
-  (that also becomes the screen translation language).
-- {{"action": "language", "target": "main" | "secondary" | "others" | "screen", "language": "<code>"}}
+- {{"action": "language", "target": "main" | "secondary" | "others" | "spatial", "language": "<code>"}}
   change a target language. main = the language my speech is translated into; secondary = the second output
-  language ("" turns it off); others = the language other players are translated into; screen = screen translation.
+  language ("" turns it off); others = the language other players are translated into; spatial = VR spatial capture translation.
   Codes: zh-CN, zh-TW, en, ja, ko, ru, es, fr, de, pt, it, id (or another BCP-47 code).
-- {{"action": "wrist", "side": "left" | "right" | "both", "content": "others" | "self" | "screen" | "off"}}
+- {{"action": "wrist", "side": "left" | "right" | "both", "content": "others" | "self" | "off"}}
   choose what the VR wrist card shows.
 
 Several commands in one request are allowed, in the order they were asked.
@@ -77,11 +74,6 @@ def _clean(item) -> dict | None:
         modes = [m for m in item.get('modes') or [] if m in MODES]
         modes = list(dict.fromkeys(modes))
         return {'action': action, 'modes': modes} if modes else None
-    if action == 'screen_translate':
-        language = str(item.get('language') or '').strip()
-        if language and _LANG_CODE.fullmatch(language):
-            return {'action': 'screen_translate', 'language': language}
-        return {'action': 'screen_translate'}
     if action == 'language':
         target = item.get('target')
         language = str(item.get('language') or '').strip()

@@ -41,6 +41,7 @@ class AudioResampler:
         output_rate: int,
         channels: int = 1,
         sample_width: int = 2,
+        quality: str = 'HQ',
     ):
         if sample_width not in self._DTYPE_MAP:
             raise ValueError(f"不支持的 sample_width: {sample_width}，仅支持 1/2/4")
@@ -60,7 +61,7 @@ class AudioResampler:
             self.output_rate,
             self.channels,
             dtype=self._SOXR_DTYPE_MAP[self.sample_width],
-            quality='QQ',
+            quality=quality,
         )
 
     @property

@@ -11,6 +11,7 @@ import numpy as np
 import pyaudio
 
 import config
+from audio_preprocess import MicrophoneAudioProcessor
 from audio_resampler import AudioResampler
 from audio_debug_recorder import WaveDebugRecorder
 from audio_runtime_guard import hold_portaudio
@@ -85,23 +86,32 @@ async def _send_queue_payload(state, recognizer, generation: int, payload) -> No
     )
     for frame in frames:
         if not (
-            state.recognition_active
+            getattr(state, 'self_enabled', True)
+            and state.recognition_active
             and generation == getattr(state, 'audio_send_generation', 0)
         ):
             break
         # Synthetic tail frames are intentionally sent back-to-back: server
         # VAD needs audio duration, not wall-clock pacing.
-        await send_audio_frame_async(state, recognizer, frame)
+        await send_audio_frame_async(state, recognizer, frame, generation=generation)
 
 
-async def _run_recognizer_control_async(state, recognizer, method_name: str) -> bool:
+async def _run_recognizer_control_async(state, recognizer, method_name: str, *, generation=None) -> bool:
     """Run pause/resume in the serialized ASR executor and surface failures."""
     state.ensure_asr_send_executor()
     method = getattr(recognizer, method_name)
     loop = asyncio.get_running_loop()
-    try:
-        await loop.run_in_executor(state.asr_send_executor, method)
+
+    def control():
+        if generation is not None and (
+            not getattr(state, 'self_enabled', True) or generation != getattr(state, 'audio_send_generation', 0)
+        ):
+            return False
+        method()
         return True
+
+    try:
+        return await loop.run_in_executor(state.asr_send_executor, control)
     except Exception as exc:
         print(f'[VAD] ASR {method_name} 失败: {exc}')
         return False
@@ -137,9 +147,8 @@ async def init_audio_stream(state):
                 except Exception:
                     return None
 
-            def _resolve_capture_channels(idx: Optional[int]) -> int:
+            def _resolve_capture_channels(info: Optional[dict]) -> int:
                 requested_channels = target_channels
-                info = _get_device_info(idx)
                 if not info:
                     return requested_channels
 
@@ -173,24 +182,11 @@ async def init_audio_stream(state):
                     kwargs['input_device_index'] = int(idx)
                 return state.mic.open(**kwargs)
 
-            def _get_device_default_rate(idx: Optional[int]) -> Optional[int]:
-                info = _get_device_info(idx)
-                if info:
-                    r = info.get('defaultSampleRate')
-                    if r:
-                        return int(round(float(r)))
-                return None
-
-            def _init_resampler(in_rate: int, out_rate: int):
-                if in_rate != out_rate:
-                    state.resampler = AudioResampler(
-                        input_rate=in_rate,
-                        output_rate=out_rate,
-                        channels=target_channels,
-                        sample_width=2,
-                    )
-                else:
-                    state.resampler = None
+            def _get_device_default_rate(info: Optional[dict]) -> Optional[int]:
+                try:
+                    return round(float(info.get('defaultSampleRate'))) if info else None
+                except (TypeError, ValueError, OverflowError):
+                    return None
 
             def _init_debug_audio_recorders(in_rate: int, out_rate: int):
                 if state.debug_pre_audio_recorder is not None:
@@ -233,35 +229,40 @@ async def init_audio_stream(state):
                         state.debug_audio_recorder = None
                         print(f'[Audio] 无法初始化重采样后调试录音: {e}')
 
-            # 先尝试按 16k（ASR 期望）打开；失败则按设备默认采样率打开并重采样
             dev_idx = int(device_index) if device_index is not None else None
-            try:
-                state.input_sample_rate = target_rate
-                state.input_block_size = int(config.BLOCK_SIZE)
-                state.capture_channels = _resolve_capture_channels(dev_idx)
-                _init_resampler(target_rate, target_rate)
-                state.stream = _open_with(
-                    target_rate, state.input_block_size, dev_idx, state.capture_channels,
-                )
-            except Exception:
-                device_rate = _get_device_default_rate(dev_idx)
+            info = _get_device_info(dev_idx)
+            prefer_native = bool(info and info.get('prefer_native_rate'))
+            device_rate = _get_device_default_rate(info)
+            native_rate = device_rate if device_rate and device_rate > 0 and device_rate != target_rate else None
+            state.capture_channels = _resolve_capture_channels(info)
 
-                if device_rate is not None and device_rate > 0 and device_rate != target_rate:
-                    scaled_block = max(256, int(round(config.BLOCK_SIZE * (device_rate / target_rate))))
-                    state.input_sample_rate = int(device_rate)
-                    state.input_block_size = int(scaled_block)
-                    state.capture_channels = _resolve_capture_channels(dev_idx)
-                    _init_resampler(state.input_sample_rate, target_rate)
-                    state.stream = _open_with(
-                        state.input_sample_rate, state.input_block_size,
-                        dev_idx, state.capture_channels,
-                    )
-                    print(
-                        f"[Audio] 设备不支持 {target_rate}Hz，"
-                        f"已使用 {state.input_sample_rate}Hz / {state.capture_channels}ch 采集并实时重采样"
-                    )
-                else:
+            def _open_at(rate: int):
+                block_size = int(config.BLOCK_SIZE)
+                resampler = None
+                if rate != target_rate:
+                    block_size = max(256, round(block_size * rate / target_rate))
+                    resampler = AudioResampler(rate, target_rate, quality='HQ')
+                stream = _open_with(rate, block_size, dev_idx, state.capture_channels)
+                state.stream = stream
+                state.input_sample_rate = rate
+                state.input_block_size = block_size
+                state.resampler = resampler
+
+            first_rate = native_rate if prefer_native and native_rate else target_rate
+            fallback_rate = target_rate if first_rate != target_rate else native_rate
+            try:
+                _open_at(first_rate)
+            except Exception:
+                if fallback_rate is None:
                     raise
+                _open_at(fallback_rate)
+
+            # Reopening for a device switch or hotplug starts with fresh DSP state.
+            state.audio_processor = MicrophoneAudioProcessor(
+                sample_rate=target_rate,
+                auto_gain=getattr(config, 'MIC_AUTO_GAIN', True),
+                gain_db=getattr(config, 'MIC_GAIN_DB', 0.0),
+            )
 
             print(f'[Audio] 实际采集格式: {state.input_sample_rate}Hz / {state.capture_channels}ch / 16-bit')
             if state.capture_channels != target_channels:
@@ -310,6 +311,7 @@ async def close_audio_stream(state):
                 state.debug_audio_recorder = None
             state.stream = None
             state.mic = None
+            state.audio_processor = None
 
     await loop.run_in_executor(state.audio_executor, _close)
 
@@ -366,6 +368,8 @@ async def read_audio_data(state):
             data = state.stream.read(state.input_block_size, exception_on_overflow=False)
             if not data:
                 return None
+            if not getattr(state, 'self_enabled', True):
+                return b''
             if state.debug_pre_audio_recorder is not None:
                 state.debug_pre_audio_recorder.write(data)
 
@@ -389,6 +393,13 @@ async def read_audio_data(state):
                 if state.resampler is not None
                 else capture_data
             )
+            processor = getattr(state, 'audio_processor', None)
+            if processor is not None:
+                processor.configure(
+                    auto_gain=getattr(config, 'MIC_AUTO_GAIN', True),
+                    gain_db=getattr(config, 'MIC_GAIN_DB', 0.0),
+                )
+                processed_data = processor.process_pcm16(processed_data)
             if state.debug_audio_recorder is not None and processed_data:
                 state.debug_audio_recorder.write(processed_data)
             return processed_data
@@ -399,13 +410,22 @@ async def read_audio_data(state):
     return await loop.run_in_executor(state.audio_executor, _read)
 
 
-async def send_audio_frame_async(state, recognizer, data: bytes):
+async def send_audio_frame_async(state, recognizer, data: bytes, *, generation=None):
     """异步发送音频帧。"""
     global _last_send_fail_log_at, _send_fail_count_since_log
     loop = asyncio.get_event_loop()
     state.ensure_asr_send_executor()
+
+    def send():
+        if generation is None or (
+            getattr(state, 'self_enabled', True)
+            and state.recognition_active
+            and generation == getattr(state, 'audio_send_generation', 0)
+        ):
+            recognizer.send_audio_frame(data)
+
     try:
-        await loop.run_in_executor(state.asr_send_executor, recognizer.send_audio_frame, data)
+        await loop.run_in_executor(state.asr_send_executor, send)
     except Exception as exc:
         # 发送失败不中断采集，但必须留下可观测信号（原 except: pass 完全吞掉，
         # 连接死亡后无任何提示）
@@ -494,7 +514,7 @@ class GatePreBuffer:
         return bool(self._frames)
 
 
-async def audio_capture_task(state, recognizer):
+async def audio_capture_task(state, recognizer=None):
     """异步音频捕获任务。"""
     print('Starting audio capture...')
     send_queue: asyncio.Queue = asyncio.Queue(maxsize=_asr_send_queue_maxsize())
@@ -504,7 +524,7 @@ async def audio_capture_task(state, recognizer):
         while True:
             generation, payload = await send_queue.get()
             try:
-                await _send_queue_payload(state, recognizer, generation, payload)
+                await _send_queue_payload(state, recognizer or state.recognition_instance, generation, payload)
             except Exception as exc:
                 # 发送异常不得杀死 worker：一旦 worker 死亡，队列的 join()
                 # 将永远无法完成，等待排空的调用方会被永久卡死
@@ -522,15 +542,12 @@ async def audio_capture_task(state, recognizer):
     _vad_verbose = bool(getattr(config, 'ENABLE_VAD_GATING_VERBOSE', False))
     # 本地门控停止转发真实静音后，补发服务端判停所需的合成静音。
     # DashScope Recognition 后端需要完整判停窗口；其他后端仅保留安全余量。
-    _vad_tail_seconds = _vad_gate_tail_seconds(state.current_asr_backend)
-    _vad_end_burst = _make_silence_burst(
-        _vad_tail_seconds,
-        int(getattr(config, 'SAMPLE_RATE', 16000) or 16000),
-    )
+    vad_backend = state.current_asr_backend
+    _vad_end_burst = _make_silence_burst(_vad_gate_tail_seconds(vad_backend), config.SAMPLE_RATE)
     # DashScope Recognition 的本地 VAD 断句直接复用游戏内闭麦已验证的
     # pause/stop -> resume/start 生命周期，不再依赖服务端接受突发合成静音。
     _vad_rolls_recognition_session = (
-        state.current_asr_backend in DASHSCOPE_SERVER_VAD_BACKENDS
+        vad_backend in DASHSCOPE_SERVER_VAD_BACKENDS
     )
     _vad_recognition_paused = False
     # 防止切换后端或一次短促误触发时，结束一个尚未送入真实音频的
@@ -588,7 +605,8 @@ async def audio_capture_task(state, recognizer):
     def _flip_generation_current(generation: int) -> bool:
         """翻转动作登记时的会话代次是否仍然有效（防跨会话执行）。"""
         return (
-            state.recognition_active
+            getattr(state, 'self_enabled', True)
+            and state.recognition_active
             and generation == getattr(state, 'audio_send_generation', 0)
         )
 
@@ -616,7 +634,9 @@ async def audio_capture_task(state, recognizer):
             )
         if not _flip_generation_current(generation):
             return
-        paused = await _run_recognizer_control_async(state, recognizer, 'pause')
+        paused = await _run_recognizer_control_async(
+            state, recognizer or state.recognition_instance, 'pause', generation=generation,
+        )
         if not _flip_generation_current(generation):
             return
         _vad_recognition_paused = paused
@@ -633,7 +653,9 @@ async def audio_capture_task(state, recognizer):
         if not _vad_recognition_paused:
             # 前序 pause 失败或会话本就活动：无需 resume
             return
-        resumed = await _run_recognizer_control_async(state, recognizer, 'resume')
+        resumed = await _run_recognizer_control_async(
+            state, recognizer or state.recognition_instance, 'resume', generation=generation,
+        )
         if not _flip_generation_current(generation):
             return
         if not resumed:
@@ -700,6 +722,7 @@ async def audio_capture_task(state, recognizer):
                     await asyncio.sleep(0.1)
                     continue
             # 始终读取音频数据,避免缓冲区积压
+            read_generation = getattr(state, 'audio_send_generation', 0)
             data = await read_audio_data(state)
             if data is None:
                 if getattr(state, '_audio_hotplug_enabled', False) is True:
@@ -712,10 +735,6 @@ async def audio_capture_task(state, recognizer):
                     await asyncio.sleep(0.1)
                     continue
                 break
-            if not data:
-                await asyncio.sleep(0.001)
-                continue
-
             # 会话代次变化（开麦/闭麦/切后端）：清空预缓冲，避免跨会话补发旧音频
             _generation = getattr(state, 'audio_send_generation', 0)
             if _generation != _vad_pre_generation:
@@ -725,6 +744,19 @@ async def audio_capture_task(state, recognizer):
                 _vad_recognition_paused = False
                 _vad_recognition_has_audio = False
                 _vad_resume_pending = False
+                if not getattr(state, 'self_enabled', True):
+                    _drain_send_queue(send_queue)
+                    resampler = state.resampler
+                    if resampler is not None:
+                        resampler.reset()
+                if vad_backend != state.current_asr_backend:
+                    vad_backend = state.current_asr_backend
+                    _vad_rolls_recognition_session = vad_backend in DASHSCOPE_SERVER_VAD_BACKENDS
+                    _vad_end_burst = _make_silence_burst(_vad_gate_tail_seconds(vad_backend), config.SAMPLE_RATE)
+
+            if not data or not getattr(state, 'self_enabled', True) or read_generation != _generation:
+                await asyncio.sleep(0.001)
+                continue
 
             # ── VAD 侧路分析（不阻塞主通道，且仅在识别激活时进行） ──
             if state.recognition_active and state.vad_enabled and state.vad_processor is not None:

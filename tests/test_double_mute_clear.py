@@ -291,3 +291,38 @@ class TestHandleMuteChangeDoubleMute:
 
         mock_osc.clear_chatbox.assert_awaited_once()
         assert fake_state.last_mute_engaged_time is None
+
+
+def test_real_double_mute_withdraws_unconfirmed_draft(monkeypatch):
+    import config
+    import main
+    from app_state import AppState
+
+    monkeypatch.setattr(config, 'SELF_CONFIRM_BEFORE_SEND', True)
+    monkeypatch.setattr(config, 'ENABLE_DOUBLE_MUTE_CLEAR', True)
+    monkeypatch.setattr(config, 'SYNC_VRC_MIC_STATE', True)
+    monkeypatch.setattr(main, '_apply_mic_gate', AsyncMock())
+    clear_chatbox = AsyncMock()
+    monkeypatch.setattr(main.osc_manager, 'clear_chatbox', clear_chatbox)
+    state = AppState()
+    callback = state.recognition_callback = VRChatRecognitionCallback(state)
+    callback.on_result(RecognitionEvent(text='待撤回', is_final=True))
+    before = callback.pending_payload()
+    assert before['pending']
+
+    async def run():
+        await main.handle_mute_change(state, True)
+        await main.handle_mute_change(state, False)
+        await main.handle_mute_change(state, True)
+        assert not callback.pending_payload()['pending']
+        assert not callback.pending_action('confirm', before['pending_id'], before['pending_revision'])
+        callback.on_result(RecognitionEvent(text='迟到的终句', is_final=True))
+        assert not callback.pending_payload()['pending']
+
+    try:
+        asyncio.run(run())
+        clear_chatbox.assert_awaited_once()
+    finally:
+        callback.close_outputs()
+        for executor in (state.executor, state.audio_executor, state.asr_send_executor):
+            executor.shutdown()

@@ -78,6 +78,14 @@ def detect_system_proxy() -> Optional[str]:
 
 def refresh_system_proxy() -> Optional[str]:
     """Refresh system proxy detection and return the current proxy URL."""
+    try:
+        from proxy_detector import refresh_system_proxy_env
+    except ModuleNotFoundError as exc:
+        if exc.name != "proxy_detector":
+            raise
+    else:
+        proxies = refresh_system_proxy_env() or {}
+        return proxies.get("https") or proxies.get("http") or proxies.get("all")
     _clear_managed_proxy_env()
     proxy_url = detect_system_proxy()
     if proxy_url:

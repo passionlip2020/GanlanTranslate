@@ -1,11 +1,16 @@
 from __future__ import annotations
 
+import asyncio
+from concurrent.futures import ThreadPoolExecutor
+from threading import Barrier, Event, Thread
 import time
 import unittest
 import wave
 from pathlib import Path
+from unittest.mock import Mock
 
 import numpy as np
+import pytest
 
 import config
 from local_asr.model_manager import prepare_engine
@@ -15,6 +20,188 @@ from speech_recognizers.local_speech_recognizer import (
     LOCAL_VAD_CHUNK_SAMPLES,
     LocalSpeechRecognizer,
 )
+from speech_recognizers.session_switch import SessionCallback
+
+
+@pytest.mark.parametrize(("model", "engine", "expected"), [
+    ("qwen", None, ("qwen", None)),
+    ("qwen3-asr-flash-realtime", None, ("qwen", None)),
+    ("qwen_audio3", None, ("qwen_audio3", None)),
+    ("dashscope", None, ("dashscope", None)),
+    ("custom_stt", None, ("custom_stt", None)),
+    ("local", "qwen3-asr", ("local", "qwen3-asr")),
+    ("local:sensevoice", "qwen3-asr", ("local", "sensevoice")),
+    ("local:qwen3-asr", "sensevoice", ("local", "qwen3-asr")),
+])
+def test_asr_model_resolution(model, engine, expected):
+    assert config.resolve_asr_model(config.normalize_asr_model(model, engine), international=False) == expected
+
+
+def test_asr_model_api_and_legacy_preset_migration(monkeypatch):
+    from presets import snapshot_current_to_preset_dict
+    from others_pipeline import resolve_others_asr
+    from ui import app as web
+
+    for name, value in {
+        "PREFERRED_ASR_BACKEND": "qwen_audio3", "OTHERS_ASR_BACKEND": "",
+        "LOCAL_ASR_ENGINE": "sensevoice", "CONFIG_APPLIED_AT_MS": 0,
+    }.items():
+        monkeypatch.setattr(config, name, value)
+    monkeypatch.setattr(web, "_get_service_lifecycle", lambda: "stopped")
+    client = web.app.test_client()
+    assert client.post("/api/config", json={
+        "api": {"mode": "custom"}, "asr": {"model": "qwen", "preferred_backend": "custom_stt"},
+        "others_translation": {"asr_model": "local:qwen3-asr"},
+    }).status_code == 200
+    assert config.selected_asr_models() == ("qwen", "local:qwen3-asr")
+    assert config.LOCAL_ASR_ENGINE == "sensevoice"
+    assert resolve_others_asr() == ("local", "qwen3-asr")
+    result = client.post("/api/asr/models", json={"self_model": "local:sensevoice"})
+    assert result.json["effective_others"] == "local:qwen3-asr"
+    assert client.post("/api/asr/models", json={"others_model": ""}).json["effective_others"] == "local:sensevoice"
+    assert config.resolve_asr_model("dashscope", international=True) == ("qwen_audio3", None)
+    assert snapshot_current_to_preset_dict({
+        "ASR_BACKEND": "local", "LOCAL_ASR_ENGINE": "qwen3-asr", "OTHERS_ASR_BACKEND": "qwen",
+    }) == {"ASR_MODEL": "local:qwen3-asr", "OTHERS_ASR_MODEL": "qwen"}
+
+
+def test_missing_explicit_local_weights_never_select_cloud(monkeypatch, tmp_path):
+    import main
+    from local_asr import model_manager
+    from speech_recognizers import recognizer_factory
+
+    monkeypatch.setattr(model_manager, "MODELS_DIR", tmp_path)
+    monkeypatch.setattr(model_manager, "PACKAGE_DIR", tmp_path)
+    create = Mock()
+    monkeypatch.setattr(main, "create_recognizer", create)
+    assert recognizer_factory.select_backend("local:sensevoice", config.VALID_ASR_BACKENDS) == "local"
+    with pytest.raises(RuntimeError, match="SenseVoice"):
+        main._build_self_asr(None, ("local", "sensevoice"), None, active=False)
+    create.assert_not_called()
+
+
+@pytest.mark.parametrize("failure", [None, "self_load", "others_start"])
+def test_running_asr_switch_waits_and_rolls_back_all_lanes(monkeypatch, failure):
+    import main
+    from app_state import AppState
+
+    async def exercise():
+        state = AppState()
+        state.mode_status.update(self="running", others="running")
+        state.others_capture_status = "capturing"
+        state.recognition_active = state.recognition_started = True
+        state.self_asr_selection = state.others_asr_selection = ("qwen", None)
+        old_self, old_others = Mock(), Mock()
+        state.recognition_instance = old_self
+        state.others_recognition_instance = old_others
+        state.recognition_callback = Mock()
+        state.self_asr_callback = SessionCallback(state.recognition_callback, "qwen", active=True)
+        gate = SessionCallback(Mock(), "local")
+        start_entered, allow_ready = Event(), Event()
+        replacement = Mock()
+
+        def start():
+            start_entered.set()
+            assert allow_ready.wait(timeout=5)
+            gate.on_session_started()
+
+        def build(state_arg, selection, loop, *, active):
+            assert selection == ("local", "sensevoice") and not active
+            if failure == "self_load":
+                raise RuntimeError("model cannot load")
+            replacement.start.side_effect = start
+            return replacement, Mock(), gate, None, None
+
+        next_others = Mock()
+        next_others_gate = SessionCallback(Mock(), "local")
+
+        async def prepare_others(selection):
+            assert selection == ("local", "qwen3-asr")
+            if failure == "others_start":
+                raise RuntimeError("replacement could not start")
+            next_others_gate.on_session_started()
+            return next_others, next_others_gate, install_others
+
+        def install_others(started):
+            assert started
+            state.others_recognition_instance = next_others
+            return old_others
+
+        state.prepare_others_asr = prepare_others
+        monkeypatch.setattr(main, "_build_self_asr", build)
+        switch = asyncio.create_task(main.switch_asr_models(
+            state, ("local", "sensevoice"), ("local", "qwen3-asr"),
+        ))
+        try:
+            if failure != "self_load":
+                assert await asyncio.to_thread(start_entered.wait, 5)
+                assert state.recognition_instance is old_self
+                assert state.others_recognition_instance is old_others
+                allow_ready.set()
+            if failure:
+                with pytest.raises(RuntimeError, match="load|start"):
+                    await switch
+                assert state.recognition_instance is old_self
+                assert state.others_recognition_instance is old_others
+                old_self.stop.assert_not_called()
+                old_others.stop.assert_not_called()
+                if failure == "others_start":
+                    replacement.stop.assert_called_once()
+            else:
+                await switch
+                assert state.recognition_instance is replacement
+                assert state.others_recognition_instance is next_others
+                assert state.self_asr_selection == ("local", "sensevoice")
+                old_self.stop.assert_called_once()
+                old_others.stop.assert_called_once()
+        finally:
+            allow_ready.set()
+            for executor in (state.executor, state.audio_executor, state.asr_send_executor):
+                executor.shutdown()
+
+    asyncio.run(exercise())
+
+
+def test_cloud_startup_requires_provider_acknowledgment():
+    callback = SessionCallback(Mock(), "qwen")
+    recognizer = Mock()
+
+    def reject():
+        callback.on_session_started()
+        callback.on_error(RuntimeError("server rejected startup"))
+
+    recognizer.start.side_effect = reject
+    with pytest.raises(RuntimeError, match="server rejected startup"):
+        callback.start_and_wait(recognizer)
+
+
+def test_download_route_reserves_under_lock_before_worker_runs(monkeypatch):
+    from local_asr import model_manager
+    from ui import app as web
+
+    workers = []
+    requests_ready = Barrier(2)
+
+    class DeferredThread:
+        def __init__(self, *, target, args, **kwargs):
+            workers.append((target, args))
+
+        def start(self):
+            pass
+
+    monkeypatch.setattr(model_manager, "Thread", DeferredThread)
+    monkeypatch.setattr(model_manager, "_download_state", {"running": False})
+    monkeypatch.setattr(model_manager, "_download_errors", {})
+
+    def request(engine):
+        requests_ready.wait(timeout=5)
+        return web.app.test_client().post("/api/local-asr/download", json={"engine": engine}).status_code
+
+    with ThreadPoolExecutor(2) as executor:
+        statuses = list(executor.map(request, ("sensevoice", "qwen3-asr")))
+    assert sorted(statuses) == [200, 409]
+    assert len(workers) == 1
+    assert model_manager.get_download_status()["running"] is True
 
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
@@ -93,6 +280,95 @@ class _StubEngine:
         if self.calls == 1:
             return {"text": "第一句，第二句", "language": "zh", "language_name": "zh"}
         return {"text": "最终一句", "language": "zh", "language_name": "zh"}
+
+
+@pytest.mark.parametrize('voiced_chunks, keep', [({0, 1, 3, 4, 6, 7, 10}, True), ({0, 10}, False)])
+def test_vad_density_excludes_trailing_silence(voiced_chunks, keep):
+    vad = VADProcessor(min_speech_duration=0.35, pre_speech_duration=0)
+    vad.mode = 'energy'
+    silence = np.zeros(LOCAL_VAD_CHUNK_SAMPLES, dtype=np.float32)
+    speech = np.full_like(silence, 0.1)
+    for index in range(11):  # ~0.35 seconds of speech or intermittent noise
+        assert vad.process_chunk(speech if index in voiced_chunks else silence) is None
+    for _ in range(24):
+        assert vad.process_chunk(silence) is None
+    segment = vad.process_chunk(silence)  # 0.8 seconds of trailing silence
+    if keep:
+        assert len(segment) == 36 * LOCAL_VAD_CHUNK_SAMPLES
+    else:
+        assert segment is None
+    assert not vad.is_speaking
+
+
+def test_pause_drains_audio_in_order_when_worker_is_converting(monkeypatch):
+    recognizer = LocalSpeechRecognizer(CollectingCallback())
+    recognizer._engine = _StubEngine()
+    first_frame = b'\x01\x00'
+    converting, release, pause_started, paused = Event(), Event(), Event(), Event()
+    actions = []
+    convert = recognizer._pcm_to_float32
+
+    def convert_frame(data):
+        if data == first_frame:
+            converting.set()
+            assert release.wait(3)
+        return convert(data)
+
+    def pause():
+        pause_started.set()
+        recognizer.pause()
+        paused.set()
+
+    monkeypatch.setattr(recognizer, '_pcm_to_float32', convert_frame)
+    monkeypatch.setattr(recognizer, '_feed_samples', lambda samples: actions.extend(samples * 32768))
+    monkeypatch.setattr(recognizer, '_finalize_current_segment_locked', lambda: actions.append('final'))
+    pause_thread = Thread(target=pause)
+    with recognizer._lock:
+        recognizer.start()
+        for value in (1, 2, 3):
+            recognizer.send_audio_frame(value.to_bytes(2, 'little'))
+    try:
+        assert converting.wait(3)
+        pause_thread.start()
+        assert pause_started.wait(3)
+        assert not paused.wait(0.15)
+        release.set()
+        assert paused.wait(3)
+        recognizer.send_audio_frame(b'\x04\x00')
+        assert actions == [1, 2, 3, 'final']
+        assert not recognizer._audio_chunks
+    finally:
+        release.set()
+        if pause_thread.ident is not None:
+            pause_thread.join(timeout=3)
+        recognizer.stop()
+
+
+def test_flush_pending_recovers_from_error_callback_and_has_timeout(monkeypatch):
+    callback = CollectingCallback()
+    callback.on_error = Mock(side_effect=RuntimeError('callback failed'))
+    recognizer = LocalSpeechRecognizer(callback)
+    release = Event()
+    audio = np.ones(LOCAL_VAD_CHUNK_SAMPLES, dtype=np.float32)
+
+    def transcribe(samples, *, is_final):
+        if samples[0] == 1:
+            assert release.wait(3)
+            raise ValueError('transcription failed')
+        return 'next final', {}
+
+    monkeypatch.setattr(recognizer, '_transcribe', transcribe)
+    try:
+        recognizer._enqueue_transcribe(audio, is_final=True)
+        recognizer._enqueue_transcribe(2 * audio, is_final=True)
+        assert recognizer.flush_pending(timeout=0.01) is False
+        release.set()
+        assert recognizer.flush_pending(timeout=3) is True
+        callback.on_error.assert_called_once()
+        assert [(event.text, event.is_final) for event in callback.events] == [('next final', True)]
+    finally:
+        release.set()
+        recognizer.stop()
 
 
 class LocalAsrTests(unittest.TestCase):

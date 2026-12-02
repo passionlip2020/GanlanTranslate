@@ -447,8 +447,8 @@ class OSCManager:
                 self._pending_message = None
             self._last_send_time = 0.0
 
-        if pending_message is not None:
-            self._send_message_immediately(pending_message.text, pending_message.ongoing)
+            if pending_message is not None:
+                self._send_message_immediately(pending_message.text, pending_message.ongoing)
         self._last_mute_value = None
 
     @staticmethod
@@ -736,7 +736,15 @@ class OSCManager:
             text = message.text
             ongoing = message.ongoing
 
-        self._send_message_immediately(text, ongoing)
+            self._send_message_immediately(text, ongoing)
+
+    def cancel_pending_typing_text(self):
+        with self._state_lock:
+            if self._pending_message is not None and self._pending_message.ongoing:
+                self._pending_message = None
+                if self._pending_timer is not None:
+                    self._pending_timer.cancel()
+                    self._pending_timer = None
     
     def _send_message_immediately(self, text: str, ongoing: bool):
         """
@@ -754,16 +762,26 @@ class OSCManager:
             if len(preview) > 80:
                 preview = preview[:80] + "…"
             self._emit(f"[OSC] 已发送 -> {self._udp_send_target}: {preview} (ongoing={ongoing})")
+            return True
         except Exception as e:
             logger.error(f"[OSC] Failed to send OSC message: {e}")
+            return False
     
-    async def set_typing(self, typing: bool):
+    async def set_typing(self, typing: bool, *, guard=None):
         if (self._ipc_client is not None 
                 and self._ipc_client.is_connected() 
                 and self._ipc_client.is_delegate_osc_enabled()):
-            await self._ipc_client.set_typing(typing)
+            if guard is None:
+                await self._ipc_client.set_typing(typing)
+            else:
+                await self._ipc_client.send_message("", typing, guard=guard)
             return
-        self.set_typing_sync(typing)
+        if guard is None:
+            self.set_typing_sync(typing)
+        else:
+            with guard() as current:
+                if current:
+                    self.set_typing_sync(typing)
 
     def set_typing_sync(self, typing: bool):
         """
@@ -779,20 +797,34 @@ class OSCManager:
         except Exception as e:
             logger.error(f"[OSC] Failed to set typing state: {e}")
     
-    async def send_text(self, text: str, ongoing: bool):
+    async def send_text(self, text: str, ongoing: bool, *, guard=None):
         filtered = self._apply_plugins(text, ongoing)
         if text and not filtered:
             if not ongoing:
-                await self.set_typing(False)   # 插件让这句不发，别让「正在输入」一直亮着
-            return
+                if guard is None:
+                    await self.set_typing(False)
+                elif (self._ipc_client is not None and self._ipc_client.is_connected()
+                      and self._ipc_client.is_delegate_osc_enabled()):
+                    await self._ipc_client.send_message("", False, guard=guard)
+                else:
+                    with guard() as current:
+                        if current:
+                            self.set_typing_sync(False)
+            return True
         text = filtered
         if (self._ipc_client is not None 
                 and self._ipc_client.is_connected() 
                 and self._ipc_client.is_delegate_osc_enabled()):
             text = self._prepare_outgoing_text_for_osc(text)
-            await self._ipc_client.send_message(text, ongoing)
-            return
-        self.send_text_sync(text, ongoing, apply_plugins=False)
+            if guard is None:
+                return await self._ipc_client.send_message(text, ongoing)
+            return await self._ipc_client.send_message(text, ongoing, guard=guard)
+        if guard is None:
+            return self.send_text_sync(text, ongoing, apply_plugins=False)
+        with guard() as current:
+            if current:
+                return self.send_text_sync(text, ongoing, apply_plugins=False)
+        return False
 
     @staticmethod
     def _apply_plugins(text: str, ongoing: bool) -> str:
@@ -825,8 +857,7 @@ class OSCManager:
                     self._pending_timer = None
                 self._pending_message = None
                 self._last_send_time = time.time()
-            self._send_message_immediately(text, False)
-            return
+            return self._send_message_immediately(text, False)
         
         # 确定优先级
         priority = PRIORITY_LOW if ongoing else PRIORITY_HIGH

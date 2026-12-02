@@ -47,20 +47,14 @@ def test_manifest_matches_source():
 @pytest.mark.parametrize('text, expected', [
     ('启动自我翻译', {'action': 'start', 'modes': ['self']}),
     ('起动自我翻译。', {'action': 'start', 'modes': ['self']}),          # 同音字、标点
-    ('关闭所有功能', {'action': 'stop', 'modes': ['self', 'others', 'screen']}),
-    ('翻译一下画面', {'action': 'screen_translate'}),
-    # 1.0.1：客气话、语气词说不说都行；「把画面翻译成中文」= 改画面语言再翻译一次
-    ('帮我翻译一下屏幕吧。', {'action': 'screen_translate'}),
-    ('请翻译画面', {'action': 'screen_translate'}),
-    ('把画面翻译一下', {'action': 'screen_translate'}),
-    ('嗯，截图翻译', {'action': 'screen_translate'}),
-    ('把画面翻译成中文', {'action': 'screen_translate', 'language': 'zh-CN'}),
-    ('Please translate the screen into Japanese.', {'action': 'screen_translate', 'language': 'ja'}),
-    ('画面语言改成英语', {'action': 'language', 'target': 'screen', 'language': 'en'}),
+    ('关闭所有功能', {'action': 'stop', 'modes': ['self', 'others']}),
+    ('翻译一下画面', None),
+    ('空间截图语言改成英语', {'action': 'language', 'target': 'spatial', 'language': 'en'}),
+    ('画面语言改成英语', {'action': 'language', 'target': 'spatial', 'language': 'en'}),
     ('帮我把他人翻译改成日语', {'action': 'language', 'target': 'others', 'language': 'ja'}),
     ('主语言改成日语', {'action': 'language', 'target': 'main', 'language': 'ja'}),
     ('关闭第二语言', {'action': 'language', 'target': 'secondary', 'language': ''}),
-    ('右手手腕显示画面', {'action': 'wrist', 'side': 'right', 'content': 'screen'}),
+    ('右手手腕显示画面', None),
     ('Start translating others.', {'action': 'start', 'modes': ['others']}),
     ('日本語に翻訳して', {'action': 'language', 'target': 'main', 'language': 'ja'}),
     ('我想启动自我翻译', None),
@@ -94,13 +88,14 @@ def test_old_builtin_table_upgraded():
                                 capture_output=True).stdout.decode('utf-8')
     c = _commands()
     namespace = {}
-    if 'screen_translate_to' not in old_source:         # HEAD 里还是 1.0.0 的时候才比得了
-        exec(compile(old_source, 'commands_100', 'exec'), namespace)
-        old_table = namespace['DEFAULT_TABLE']
+    exec(compile(old_source, 'commands_previous', 'exec'), namespace)
+    old_table = namespace['DEFAULT_TABLE']
+    if old_table != c.DEFAULT_TABLE:
         assert c.uses_default_table(old_table)
         assert c.uses_default_table(old_table.replace('\n', '\r\n'))
-        m = c.Matcher(old_table, '')
-        assert m.match_key(c.key('把画面翻译成中文'))['language'] == 'zh-CN'
+    m = c.Matcher(old_table, '')
+    assert m.match_key(c.key('空间截图语言改成中文'))['language'] == 'zh-CN'
+    assert m.match_key(c.key('把画面翻译成中文')) is None
     assert c.uses_default_table('') and not c.uses_default_table('start_others = 开工')
 
 
@@ -118,11 +113,11 @@ def test_intent_parse():
     spec.loader.exec_module(intent)
     reply = '```json\n{"commands": [{"action": "stop", "modes": ["others", "x"]}, ' \
             '{"action": "language", "target": "others", "language": "ja"}, {"action": "explode"}, ' \
-            '{"action": "wrist", "side": "left", "content": "screen"}]}\n```'
+            '{"action": "wrist", "side": "left", "content": "self"}, {"action": "wrist", "side": "left", "content": "screen"}]}\n```'
     assert intent.parse(reply) == [
         {'action': 'stop', 'modes': ['others']},
         {'action': 'language', 'target': 'others', 'language': 'ja'},
-        {'action': 'wrist', 'side': 'left', 'content': 'screen'},
+        {'action': 'wrist', 'side': 'left', 'content': 'self'},
     ]
     assert intent.parse('不是命令') == []
     assert intent.parse('{"commands": [{"action": "language", "target": "main", "language": "日语"}]}') == []
@@ -136,18 +131,12 @@ def plugin(tmp_path, monkeypatch):
     got = threading.Event()
     llm_replies = []
 
-    screen = {'updated_at': 0, 'status': 'idle', 'items': [], 'busy': False}
-
     def call_api(method, path, payload):
-        if path == '/api/subtitles':
-            return 200, {'screen': dict(screen)}
         calls.append((method, path, payload))
         got.set()
-        if path == '/api/screen-translate':
-            screen.update(updated_at=screen['updated_at'] + 1, status='error',
-                          message='VRChat 窗口最小化了，临时还原后截到的还是全黑')
         if path == '/api/status':
-            return 200, {'modes': {'screen': 'running'}, 'target_language': 'ja'}
+            return 200, {'modes': {'self': 'running'}, 'target_language': 'ja',
+                         'spatial': {'target_language': 'en'}}
         if path == '/api/vr/wrist':
             return 200, {'success': True, 'overlay_connected': True}
         return 200, {'success': True}
@@ -181,8 +170,8 @@ def test_fixed_phrase_runs_without_translation(plugin):
     assert wait_calls(1)[0] == ('POST', '/api/modes/start', {'modes': ['others']})
 
     calls.clear()
-    assert pm.filter_source('左手显示画面') == ''
-    assert wait_calls(1)[0] == ('POST', '/api/vr/wrist', {'side': 'left', 'content': 'screen'})
+    assert pm.filter_source('左手显示自我') == ''
+    assert wait_calls(1)[0] == ('POST', '/api/vr/wrist', {'side': 'left', 'content': 'self'})
 
     calls.clear()
     assert pm.filter_source('第二语言改成韩语') == ''
@@ -213,32 +202,24 @@ def test_natural_language_asks_llm(plugin):
     calls.clear()
     llm_replies.clear()
     assert pm.filter_source('甘岚，关闭所有功能') == ''
-    assert wait_calls(1)[0] == ('POST', '/api/modes/stop', {'modes': ['self', 'others', 'screen']})
+    assert wait_calls(1)[0] == ('POST', '/api/modes/stop', {'modes': ['self', 'others']})
     assert not llm_replies
     # 1.0.1：自然语言模式下，口令表里的口令不说唤醒词也执行（不问大模型）
     calls.clear()
-    assert pm.filter_partial_source('翻译一下画') == ''
-    assert pm.filter_source('翻译一下画面') == ''
-    assert ('POST', '/api/screen-translate', None) in wait_calls(2)
+    assert pm.filter_partial_source('空间截图语言改成') == ''
+    assert pm.filter_source('空间截图语言改成英语') == ''
+    assert ('POST', '/api/spatial-target-language', {'target_language': 'en'}) in wait_calls(1)
     assert not llm_replies
     # 打开「口令前也要先说唤醒词」后就不行了
     manager.save_settings('voice-control', {'mode': 'natural', 'fixed_need_wake': True})
-    assert pm.filter_source('翻译一下画面') == '翻译一下画面'
-    assert pm.filter_partial_source('翻译一下画') == '翻译一下画'
+    assert pm.filter_source('空间截图语言改成英语') == '空间截图语言改成英语'
+    assert pm.filter_partial_source('空间截图语言改成') == '空间截图语言改成'
 
 
-def test_screen_translate_to_language_and_result_logged(plugin, capsys):
-    manager, calls, wait_calls, _ = plugin
-    assert pm.filter_source('把画面翻译成中文') == ''
-    found = wait_calls(3)
-    assert found[0] == ('POST', '/api/screen-target-language', {'target_language': 'zh-CN'})
-    assert ('POST', '/api/screen-translate', None) in found
-    deadline = time.time() + 5                                      # 截完把失败原因写进日志
-    out = ''
-    while time.time() < deadline and '没成功' not in out:
-        time.sleep(0.1)
-        out += capsys.readouterr().out
-    assert '把画面翻译成 zh-CN：没成功（VRChat 窗口最小化了' in out
+def test_spatial_language_command(plugin):
+    _, _, wait_calls, _ = plugin
+    assert pm.filter_source('空间截图译文改成中文') == ''
+    assert wait_calls(1)[0] == ('POST', '/api/spatial-target-language', {'target_language': 'zh-CN'})
 
 
 # ---------------------------------------------------------------- 宿主
@@ -257,41 +238,52 @@ def test_host_call_api_and_wrist_commands():
     from ui import app as ui_app
     status, data = ui_app._plugin_call_api('GET', '/api/status', None)
     assert status == 200 and 'modes' in data and 'secondary_target_language' in data
-    status, data = ui_app._plugin_call_api('POST', '/api/vr/wrist', {'side': 'both', 'content': 'screen'})
+    status, data = ui_app._plugin_call_api('POST', '/api/vr/wrist', {'side': 'both', 'content': 'others'})
     assert status == 200 and data['success']
     status, _ = ui_app._plugin_call_api('POST', '/api/vr/wrist', {'side': 'up', 'content': 'screen'})
+    assert status == 400
+    status, _ = ui_app._plugin_call_api('POST', '/api/vr/wrist', {'side': 'both', 'content': 'screen'})
     assert status == 400
     commands = ui_app._vr_payload()['commands']
     assert commands[-1]['kind'] == 'wrist' and commands[-1]['side'] == 'both'
 
 
-def test_overlay_applies_wrist_command(monkeypatch):
+def test_overlay_applies_wrist_command():
+    from unittest.mock import Mock
     from vr_overlay import link as vr_link
     link = vr_link.MainLink.__new__(vr_link.MainLink)
     link._lock = threading.Lock()
     link._commands = []
     link._command_seq = 0
-    link._take_commands([{'kind': 'wrist', 'side': 'both', 'content': 'screen', 'seq': 5}])
-    link._take_commands([{'kind': 'wrist', 'side': 'both', 'content': 'screen', 'seq': 5}])   # 同一条只做一次
+    link._take_commands([{'kind': 'wrist', 'side': 'both', 'content': 'others', 'seq': 5}])
+    link._take_commands([{'kind': 'wrist', 'side': 'both', 'content': 'others', 'seq': 5}])   # 同一条只做一次
     assert len(link._commands) == 1
 
     import vr_overlay.main as vr_main
 
-    class FakeSettings:
-        def __init__(self):
-            self.data = {}
-
-        def set(self, key, value):
-            self.data[key] = value
-
     app = vr_main.OverlayApp.__new__(vr_main.OverlayApp)
     app.link = link
-    app.settings = FakeSettings()
-    app.wrist_rendered = {'left': 'x', 'right': 'x'}
+    app.settings = vr_main.Settings(None)
+    app.unified = vr_main.UnifiedOverlay(app.settings, Mock(), Mock(), vr_main.wrist_transform, Mock(),
+                                           prefix='test', hover_texture=lambda: False)
+    app.unified.set_collapsed(True)
     app.apply_link_commands()
-    assert app.settings.data == {'left_wrist': 'screen', 'right_wrist': 'screen'}
-    assert app.wrist_rendered == {'left': None, 'right': None}
+    assert not app.unified.collapsed
+    assert app.settings.get('mount') == 'left_wrist'
+    assert app.settings.get('overlay_view') == 'subtitles'
+    assert app.settings.get('overlay_visible')
     assert link.pop_commands() == []
+    link._take_commands([
+        {'kind': 'wrist', 'side': 'right', 'content': 'self', 'seq': 6},
+        {'kind': 'wrist', 'side': 'left', 'content': 'off', 'seq': 7},
+    ])
+    app.apply_link_commands()
+    assert app.settings.get('mount') == 'right_wrist' and app.settings.get('overlay_visible')
+    assert app.settings.get('overlay_view') == 'subtitles'
+    app.unified.set_collapsed(True)
+    link._take_commands([{'kind': 'wrist', 'side': 'both', 'content': 'off', 'seq': 8}])
+    app.apply_link_commands()
+    assert not app.settings.get('overlay_visible') and not app.unified.collapsed
 
 
 def test_llm_chat_needs_config(monkeypatch):

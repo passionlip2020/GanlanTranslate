@@ -130,7 +130,7 @@ def test_personalization_routes(custom_dir, client):
     # 页面打开时就带上个性化：配色、首页图片、自定义文字
     html = client.get('/').get_data(as_text=True)
     assert '"accent": "#1F6FA8"' in html
-    assert f"/api/personalization/hero-image?rev={settings['image']['rev']}" in html
+    assert 'id="hero-bg"' not in html
     injected = json.loads(re.search(r'window\.GL_PERSONALIZATION = (.*);', html).group(1))
     assert injected['hero']['title2'] == '第二行'
 
@@ -147,7 +147,7 @@ def test_index_injects_personalization_before_paint():
     # 配色在 <head> 里同步设好；theme.css 接在 tailwind.css 后面
     assert 'GL_PERSONALIZATION' in head and 'js/theme.js' in head
     assert head.index('css/tailwind.css') < head.index('css/theme.css') < head.index('css/style.css')
-    assert 'class="hero-shade' in INDEX and '#0A21159E' not in INDEX   # 遮罩改成可调浓度的变量
+    assert '<section class="hero' not in INDEX
 
 
 def test_theme_css_covers_template_colors():
@@ -164,12 +164,16 @@ def test_theme_css_covers_template_colors():
     assert not missing, missing
 
 
-def test_personalize_nav_after_plugins():
-    groups = re.findall(r'data-page-group="(\w+)" aria-pressed', INDEX)
-    assert groups == ['settings', 'features', 'plugins', 'personalize', 'info']
-    tabs = (JS / 'tabs.js').read_text(encoding='utf-8')
-    assert "personalize: ['theme', 'hero']" in tabs
-    assert 'id="page-theme"' in INDEX and 'id="page-hero"' in INDEX
+def test_desktop_navigation_and_home():
+    nav = INDEX.split('<nav class="desktop-nav">', 1)[1].split('</nav>', 1)[0]
+    assert re.findall(r'data-app-page="(\w+)"', nav) == ['home', 'translate', 'models', 'lexicon', 'system']
+    home = INDEX.split('id="page-home"', 1)[1].split('id="page-translate"', 1)[0]
+    assert home.count('<section') == 3
+    for mode in ('self', 'others', 'screenshot', 'desktop-overlay', 'vr-overlay'):
+        assert f'id="home-toggle-{mode}" type="checkbox" role="switch" checked' in home
+    system = INDEX.split('id="page-system"', 1)[1]
+    assert 'id="theme-card"' in system and 'id="plugins-card"' in system
+    assert 'id="page-hero"' not in INDEX
     # 调色盘是页面里画的：<input type=color> 在安装版窗口里会弹 Qt 的灰色对话框
     assert 'type="color"' not in INDEX and "type = 'color'" not in (JS / 'personalize.js').read_text(encoding='utf-8')
 
@@ -185,7 +189,7 @@ def test_redact_and_rules():
     lines = [
         '[10:00:00] [Others] 翻译他人管线已启动（等待 VRChat.exe）',
         '[10:00:01] [Others] 已挂接 VRChat.exe PID=24012',
-        '[10:00:02] [Screen] 识别失败: Error code: 404 - Model not exist',
+        '[10:00:02] [Others/ASR] 识别失败: Error code: 404 - Model not exist',
         '[10:00:03] [Others/ASR] 断句时识别连接已关闭，已忽略',
         '[10:00:04] [ASR] 识别错误: 401 api-key is invalid sk-abcdef1234567',
     ]
@@ -194,7 +198,7 @@ def test_redact_and_rules():
     assert ids == ['auth', 'model']                 # 挂接上了就不报 VRChat；一行只报一个原因
     assert 'sk-abcdef1234567' not in found[0]['line']
     assert L.analyze_rules(lines[:1], keys_filled={})[0]['id'] == 'vrchat'
-    missing = L.analyze_rules([], keys_filled={'asr': False, 'llm': False, 'ocr': False}, needs=['asr', 'llm'])
+    missing = L.analyze_rules([], keys_filled={'asr': False, 'llm': False}, needs=['asr', 'llm'])
     assert missing == [{'id': 'no_key', 'line': '', 'missing': ['asr', 'llm']}]
     assert L.analyze_rules(['PID=24012 started'], keys_filled={}) == []
 
@@ -298,10 +302,26 @@ def test_preset_export_by_name_with_optional_keys():
 
 def test_preset_whitelist_has_api_mode():
     import presets
-    for key in ('API_MODE', 'BAILIAN_LLM_MODEL', 'BAILIAN_OCR_MODEL'):
+    for key in ('API_MODE', 'BAILIAN_LLM_MODEL', 'SPATIAL_TARGET_LANGUAGE'):
         assert key in presets.DEFAULT_PRESET_FIELDS
     # Key 还是不进预设
     assert not any(k.endswith('_KEY') or 'API_KEY' in k for k in presets.DEFAULT_PRESET_FIELDS)
+
+
+@pytest.mark.parametrize('legacy, expected', [
+    ({'SCREEN_TARGET_LANGUAGE': 'ja'}, 'ja'),
+    ({'screen_translation': {'target_language': 'ko', 'enabled': True}}, 'ko'),
+    ({'SPATIAL_TARGET_LANGUAGE': 'fr', 'SCREEN_TARGET_LANGUAGE': 'en'}, 'fr'),
+])
+def test_spatial_target_language_migrates_on_preset_load_and_import(tmp_path, monkeypatch, legacy, expected):
+    import presets
+    path = tmp_path / 'presets.json'
+    monkeypatch.setattr(presets, 'get_presets_path', lambda: str(path))
+    path.write_text(json.dumps({'presets': [{'name': 'legacy', 'values': legacy}]}), encoding='utf-8')
+    assert presets.load_preset('legacy') == {'SPATIAL_TARGET_LANGUAGE': expected}
+    presets.import_presets({'kind': 'ganlan-preset', 'name': 'imported', 'values': legacy})
+    imported = json.loads(path.read_text(encoding='utf-8'))['presets'][-1]
+    assert imported['values'] == {'SPATIAL_TARGET_LANGUAGE': expected}
 
 
 def test_single_preset_file_imports(tmp_path, monkeypatch):
@@ -321,16 +341,17 @@ def test_single_preset_file_imports(tmp_path, monkeypatch):
 
 def test_api_card_structure():
     for element in ('api-mode-switch', 'api-panel-bailian', 'api-panel-custom', 'bailian-models', 'bailian-llm-model',
-                    'bailian-ocr-model', 'api-sub-asr', 'api-sub-llm', 'api-sub-ocr'):
+                    'api-sub-asr', 'api-sub-llm', 'spatial-target-language', 'api-sub-ocr',
+                    'bailian-ocr-model', 'spatial-ocr-provider', 'ocr-test-btn'):
         assert f'id="{element}"' in INDEX, element
     # OpenAI 兼容模式的语音识别只用 OpenAI 兼容接口（岚要求去掉「百炼实时识别」那个选择）
     assert 'asr-provider' not in INDEX and 'asrProvider' not in (JS / 'api-mode.js').read_text(encoding='utf-8')
     # 「模型」每次打开都是折叠的
     assert 'class="collapsible-content collapsed" id="bailian-models"' in INDEX
-    # 原来的三张卡（语音识别 / 翻译大模型 / 图像识别）合成了一张，图像识别那张卡没了
-    assert 'id="screen-ocr-card"' not in INDEX
+    assert 'data-mode="screen"' not in INDEX
+    assert 'id="screen-hotkey"' not in INDEX
     # 每个输入框只出现一次（百炼 Key 在两种模式之间是挪过去的，不是复制）
-    for element in ('dashscope-api-key', 'qwen-audio3-model', 'llm-base-url', 'screen-ocr-model'):
+    for element in ('dashscope-api-key', 'qwen-audio3-model', 'llm-base-url'):
         assert INDEX.count(f'id="{element}"') == 1, element
     api = (JS / 'api-mode.js').read_text(encoding='utf-8')
     assert "'https://dashscope.aliyuncs.com/compatible-mode/v1'" in api
@@ -354,17 +375,18 @@ def test_preset_fields_all_saved():
         assert element in mapped, element
 
 
-def test_others_asr_follows_api_settings():
-    assert 'id="others-asr-backend"' not in INDEX
-    assert 'data-i18n="hint.othersAsrFollowsApi"' in INDEX
+def test_others_asr_can_follow_self_or_select_a_model():
+    assert "asr_model_picker('others', 'others-asr-backend')" in INDEX
+    assert 'data-i18n="asr.followSelf"' in INDEX
     main = (JS / 'main.js').read_text(encoding='utf-8')
-    assert main.count("asr_backend: '',") == 2      # 存浏览器、发后端都是「跟随」
+    assert main.count("asr_model: asrChoiceForSave('others')") == 2
     import presets
-    assert 'OTHERS_ASR_BACKEND' not in presets.DEFAULT_PRESET_FIELDS
+    assert 'OTHERS_ASR_MODEL' in presets.DEFAULT_PRESET_FIELDS
 
 
-def test_fixed_pause_on_mute_hidden():
-    assert '<div id="fg-mic-control" class="hidden" aria-hidden="true">' in INDEX
+def test_vrc_mic_sync_is_visible_and_opt_in():
+    assert '<div id="fg-mic-control" class="sync-mic">' in INDEX
+    assert 'checked' not in re.search(r'<input[^>]+id="enable-mic-control"[^>]*>', INDEX)[0]
     assert 'id="fg-show-partial-results"' in INDEX
 
 
@@ -485,8 +507,6 @@ def test_api_test_route_uses_right_endpoint(client, monkeypatch):
 
     def fake_post(url, headers=None, files=None, data=None, json=None, timeout=None):
         calls.append({'url': url, 'files': files, 'data': data, 'json': json})
-        if url.endswith('/chat/completions') and json and isinstance(json['messages'][0]['content'], list):
-            return Resp({'choices': [{'message': {'content': 'GANLAN 2468'}}]})
         return Resp({'text': ''})
 
     monkeypatch.setattr(requests, 'post', fake_post)
@@ -496,39 +516,13 @@ def test_api_test_route_uses_right_endpoint(client, monkeypatch):
     assert r['success'] and calls[-1]['url'] == 'https://api.example.com/v1/audio/transcriptions'
     assert calls[-1]['files']['file'][0] == 'probe.wav' and calls[-1]['data'] == {'model': 'm'}
 
-    r = client.post('/api/custom-api/test', json={**base, 'kind': 'ocr'}).get_json()
-    assert calls[-1]['url'].endswith('/chat/completions')
-    assert calls[-1]['json']['messages'][0]['content'][0]['type'] == 'image_url'
-    assert r['reply'] == 'GANLAN 2468' and r['expected'] == 'GANLAN 2468'
+    assert len(calls) == 1
 
     client.post('/api/custom-api/test', json=base)
     assert calls[-1]['json']['messages'][0]['content'] == 'ping'
 
     bad = client.post('/api/custom-api/test', json={**base, 'kind': 'asr'}, headers={'Origin': 'https://example.com'})
     assert bad.status_code == 403
-    assert 'id="ocr-test-btn"' in INDEX
-
-
-def test_empty_ocr_reply_is_explained(monkeypatch, capsys):
-    import types
-    from PIL import Image
-    import screen_translation
-
-    class FakeClient:
-        def __init__(self, **kwargs):
-            message = types.SimpleNamespace(content='')
-            self.chat = types.SimpleNamespace(completions=types.SimpleNamespace(
-                create=lambda **kw: types.SimpleNamespace(choices=[types.SimpleNamespace(message=message)])))
-
-        def close(self):
-            pass
-
-    import openai
-    monkeypatch.setattr(openai, 'OpenAI', FakeClient)
-    monkeypatch.setattr(screen_translation.config, 'SCREEN_OCR_API_KEY', 'k', raising=False)
-    assert screen_translation.recognize_text(Image.new('RGB', (64, 64), 'black')) == []
-    out = capsys.readouterr().out
-    assert '返回了空内容' in out and '几乎是一种颜色' in out
 
 
 def test_dashscope_asr_uses_chat_audio(monkeypatch):
@@ -562,50 +556,11 @@ def test_dashscope_asr_uses_chat_audio(monkeypatch):
     assert body['asr_options']['language'] == 'zh'
 
 
-def test_ocr_coordinates_only_retries(monkeypatch):
-    import types
-    from PIL import Image
-    import openai
-    import screen_translation
-    prompts = []
-
-    class FakeClient:
-        def __init__(self, **kwargs):
-            def create(**kw):
-                prompt = kw['messages'][0]['content'][1]['text']
-                prompts.append(prompt)
-                text = 'Hello' if prompt == screen_translation.OCR_MODEL_PROMPT else '50,88,15,18,90 64,86,13,7,90'
-                return types.SimpleNamespace(choices=[types.SimpleNamespace(message=types.SimpleNamespace(content=text))])
-            self.chat = types.SimpleNamespace(completions=types.SimpleNamespace(create=create))
-
-        def close(self):
-            pass
-
-    monkeypatch.setattr(openai, 'OpenAI', FakeClient)
-    monkeypatch.setattr(screen_translation.config, 'SCREEN_OCR_API_KEY', 'k', raising=False)
-    monkeypatch.setattr(screen_translation.config, 'SCREEN_OCR_MODEL', 'qwen-vl-ocr', raising=False)
-    assert screen_translation.recognize_text(Image.new('RGB', (32, 32), 'white')) == ['Hello']
-    assert prompts == [screen_translation.OCR_MODEL_PROMPT]
-    monkeypatch.setattr(screen_translation.config, 'SCREEN_OCR_MODEL', 'other-vision', raising=False)
-    prompts.clear()
-    assert screen_translation.recognize_text(Image.new('RGB', (32, 32), 'white')) == ['Hello']
-    assert prompts == [screen_translation.OCR_PROMPT, screen_translation.OCR_MODEL_PROMPT]
-
-
-def test_new_default_models(monkeypatch):
+def test_new_default_models():
     import config
-    import screen_translation
     assert config.QWEN_AUDIO3_ASR_MODEL == 'qwen-audio-3.1-asr-flash-streaming'
-    assert config.SCREEN_OCR_MODEL == 'qwen3.5-ocr'
     api_mode = (JS / 'api-mode.js').read_text(encoding='utf-8')
     assert "llm: 'qwen3.7-flash'" in api_mode and 'upgradeOldDefaultModels' in api_mode
-    # 国际版没有 qwen3.5-ocr：后台换成 qwen-vl-ocr
-    monkeypatch.setattr(config, 'SCREEN_OCR_BASE_URL', screen_translation.DEFAULT_DASHSCOPE_COMPAT_URL, raising=False)
-    monkeypatch.setattr(config, 'SCREEN_OCR_MODEL', 'qwen3.5-ocr', raising=False)
-    monkeypatch.setattr(config, 'USE_INTERNATIONAL_ENDPOINT', True, raising=False)
-    assert screen_translation._ocr_model() == 'qwen-vl-ocr'
-    monkeypatch.setattr(config, 'USE_INTERNATIONAL_ENDPOINT', False, raising=False)
-    assert screen_translation._ocr_model() == 'qwen3.5-ocr'
 
 
 def test_dashscope_url_and_realtime_test(client, monkeypatch):
@@ -631,5 +586,4 @@ def test_dashscope_url_and_realtime_test(client, monkeypatch):
     assert calls == [('GET', 'https://dashscope.aliyuncs.com/compatible-mode/v1/models')]
     api_mode = (JS / 'api-mode.js').read_text(encoding='utf-8')
     assert 'function compatRealtimeAsr()' in api_mode
-    main = (JS / 'main.js').read_text(encoding='utf-8')
-    assert "apiPlan && apiPlan.asrRealtime" in main and 'dashscope: getEffectiveDashscopeKey()' in main
+    assert 'explicit ? null : compatRealtimeAsr()' in api_mode

@@ -1,33 +1,41 @@
 <div align="center">
 
-# Ganlan Translate · 甘岚翻译
+# Ganlan Translate · 甘岚翻译 (Lip Community Fork)
 
-**Real-time speech translation, built for VRChat**
+**Real-time speech & spatial screenshot translation, built for VRChat**
 
-An AI-powered, highly customizable, high-performance, all-in-one open-source translator.
-What you say is translated and sent to the VRChat chatbox in real time. What others say, and the text on your screen, can be translated for you too.
+> This repository is a community fork based on [ganlanqwq/GanlanTranslate](https://github.com/ganlanqwq/GanlanTranslate) (MIT License), fully preserving the original copyright, credits, and built-in terminology.
+> For issues or suggestions regarding this fork, please open an issue at **[passionlip2020/GanlanTranslate](https://github.com/passionlip2020/GanlanTranslate/issues)** rather than contacting the upstream author.
 
-[简体中文](README.md) · **English** · [日本語](README.ja.md)
+[简体中文](README.md) · **English** · [日本語](README.ja.md) · [한국어](README.ko.md)
 
-[Download the latest version](https://github.com/ganlanqwq/GanlanTranslate/releases/latest) · [MIT License](LICENSE.md)
+[Download Latest Fork Release](https://github.com/passionlip2020/GanlanTranslate/releases/latest) · [Upstream Project](https://github.com/ganlanqwq/GanlanTranslate) · [MIT License](LICENSE.md)
 
 <img src="images/screenshot.jpg" alt="Ganlan Translate main window" width="860">
 
 </div>
 
+## Fork Highlights (v2 UX & Architecture Overhaul)
+
+- **Instant Pure Switches (Default ON)**: Self / Others / Screenshot translation now toggle softly in milliseconds while stopping audio capture & remote sessions immediately when turned OFF (zero idle billing). Added a **"Sync VRC Microphone State"** switch (default OFF so self translation can work independently of VRC mute state).
+- **Obsidian-Glass VR Floating HUD (No SteamVR Dashboard)**: Removed the SteamVR Dashboard tab and migrated all controls into an in-overlay Settings view; enlarged clickable **Self / Others / Screenshot** quick-toggle pills in the header with an adjacent padlock lock button; enlarged magnetic hit-zone & double-sided aiming for the collapsed restore button.
+- **VR Spatial Screenshot Translation Upgrade**: Dual-mode Cloud Vision OCR / Local RapidOCR, D3D11 ROI crop, up to 3 pinned results, independent passive bilingual hover tooltip showing **both Original & Translation** without clipping, plus viewfinder centering convergence & anti-drift calibration.
+- **VR Floating Keyboard Redesign**: Unified obsidian-glass styling, wider anti-misclick keys (`1560×680`, default `0.68 m`), and refactored spatial gestures (**Grip + Trigger push/pull = scale in place**, **Grip + Thumbstick Y = adjust distance**).
+- **Compact Desktop UI + Region Snip Bilingual Translation**: Minimalist home switches + 4-tab settings with a fixed top bar; auto-opens both unified desktop overlay and VR overlay on startup (`--manual`, never auto-starts SteamVR); global hotkey **`Alt+Shift+Q`** for native-DPI multi-monitor region snipping with in-place translation cards and bilingual hover tooltips.
+
 ## What it does
 
-Ganlan Translate has three translation modes. Run any one of them, or all at once:
+Toggle self, others, and screenshot translation independently under Settings → Translation on the VR overlay.
 
 | Mode | Listens to / looks at | Where the translation goes |
 |---|---|---|
 | **Self translation** | Your microphone | The VRChat chatbox (OSC) and the self overlay |
 | **Translate others** | Other players' voices in VRChat | The others overlay, with speakers labeled A, B, C… |
-| **Translate screen** | Text in the VRChat window (one capture per hotkey press) | The screen overlay, with each translation under its original text |
+| **Spatial capture translation** | Text in a selected region of your VR view | Translations displayed near the original text |
 
 Also included:
 
-- **VR wrist subtitles**: read translations with your headset on. Raise your wrist in SteamVR to see them, and switch modes or languages from the SteamVR dashboard.
+- **VR wrist subtitles** let you read translations with your headset on. Raise your wrist to see them and use the overlay settings to switch modes or languages.
 - **Words**: add your own recognition hot words (friends' names, world names, community slang) and decide how specific words should be translated.
 - **Plugins**: drop a .zip plugin package onto the window to install it; each plugin can be turned on or off, configured and deleted on its own.
 - **Personalize**: change the theme color (the whole palette follows), the home image (with cropping) and the home text, and export these settings on their own.
@@ -52,18 +60,16 @@ Also included:
 - Detects the speaker's language automatically (about 176 languages), shows it next to the original text, then translates into the language you choose.
 - The translation language for others is set separately from self translation, with quick-switch buttons on the overlay. Others are still translated even when self translation is set to "Recognition only".
 
-### Translate screen
+### Spatial capture translation
 
-- Press the global hotkey (default `Ctrl+Alt+F8`) or the camera button on the screen overlay to capture the VRChat window once. It works even if VRChat is covered by other windows or minimized (a minimized window is briefly restored behind all other windows without taking focus, then minimized again).
-- A vision model reads the text in the capture (Qwen OCR `qwen3.5-ocr` by default, `qwen-vl-ocr` on the international site, or any OpenAI-compatible model that can see images). A sentence that wraps onto several lines on screen is joined back into one block, then each block is labeled with its language and translated.
-- Handy for signs, menus and instructions inside worlds.
+- Turn on **Screenshot** under **Settings → Translation** on the VR overlay. Hold the trigger with the controller near the side of your head to toggle the VR viewfinder. Tap the trigger once the capture frame appears.
+- RapidOCR reads the selected region locally and the translation service receives the extracted text. Set the screenshot target language in the web console or the VR translation settings.
 
 ### VR wrist subtitles (SteamVR)
 
 - In the main window, set **Display** to **VR** and click **Launch** to start the VR companion. After that it starts automatically every time you open SteamVR.
-- One subtitle card on each wrist, shown only when you raise your wrist. Under **Position & angle** in the SteamVR dashboard you can move it along three axes, rotate it freely in any direction (a full turn), and change its size, opacity and text size. Both hands mirror each other.
-- To look back through history, use the page buttons of **Others** or **Screen** on the Ganlan Translate page of the SteamVR dashboard; the wrist card follows. The wrist cards themselves can't be clicked, so turning your wrist to read them won't put VRChat into AFK.
-- Ganlan Translate has its own page in the SteamVR dashboard: start and stop the three modes, change each mode's translation language, and choose what the wrists show.
+- The VR and desktop overlays can run together. Use **Settings → Overlay** to place the VR overlay on either wrist or in front of you and adjust its size, opacity, and text size. Use **Pose & language** for position and angle.
+- Use the **Others** page buttons to review subtitle history. Point at **Hide** to collapse the overlay and use the small **Show** button to reopen it.
 
 ### Words
 
@@ -75,7 +81,7 @@ Also included:
 
 - A plugin is a .zip package whose `plugin.json` records its name, version, author and settings. Drop it onto the Ganlan Translate window (any page works), or click **Import plugin** on the **Plugins** page.
 - On the **Plugins** page you can enable, disable and delete plugins, and the gear button opens each plugin's own settings. **Info → App info** lists the installed plugins and opens the plugins folder.
-- Plugins can change what you said before it is translated (anything they add gets translated too), change the text sent to the chatbox, and receive every translation. The example plugin, "Chatbox Prefix & Suffix", adds your own text before and after every sentence you say. The "Voice Control" plugin lets you start / stop translation, translate the screen once, change the main and second language and set the VR wrist cards by voice (fixed phrases, or say a wake word and let the LLM work out what you mean); the command itself is not translated or sent to the chatbox.
+- Plugins can change what you said before it is translated (anything they add gets translated too), change the text sent to the chatbox, and receive every translation. The example plugin, "Chatbox Prefix & Suffix", adds your own text before and after every sentence you say. The "Voice Control" plugin lets you start / stop translation, change the main and second language and set the VR wrist cards by voice (fixed phrases, or say a wake word and let the LLM work out what you mean); the command itself is not translated or sent to the chatbox.
 - Plugins live in the `plugins` folder next to the program and are left alone when you upgrade. Plugins can run code, so only install ones you trust.
 - To write your own, see the [plugin guide](docs/插件开发.md) (in Chinese) and the examples in [`docs/plugin-example/`](docs/plugin-example/) and [`docs/plugin-voice-control/`](docs/plugin-voice-control/).
 
@@ -89,7 +95,7 @@ Also included:
 
 - **Presets**: save a whole set of settings as a preset, switch between presets at any time, or export them to a file to share with friends. The exported file is named after the preset (for example `test.json`). API keys are left out by default; to include them you have to tick the option and confirm three warnings, and the keys are stored as plain text.
 - **Run log**: the **Analyze errors** button in **Run Logs** on the **Core** page checks the log with built-in rules when no API key is filled in, and otherwise asks your translation model to explain the cause and fix in a pop-up (keys are removed before sending). **Info → App info** can export the log so you can send it to the developer.
-- **Overlays**: the self, others and screen overlays open separately and can float on top of other windows.
+- **Overlays**: the self and others overlays open separately and can float on top of other windows.
 - **Tray**: closing the main window only minimizes it to the tray. Opening the program again brings back the existing window instead of starting a second copy. Right-click the tray icon to start or stop each mode and open or close each overlay.
 
 ## Download and install
@@ -108,10 +114,10 @@ To uninstall, click **Uninstall…** in **Info → App info**, or uninstall from
 
 1. **Get a key**: the easiest way is to create an Alibaba Cloud Model Studio (Bailian / DashScope) API key in the [Model Studio console](https://modelstudio.console.aliyun.com/ap-southeast-1?tab=doc#/api-key); new accounts usually get a free quota.
 2. **Enter it in the app**: open Ganlan Translate and pick a mode under **Core → API settings**. Settings are saved automatically.
-   - **Bailian** (recommended): one Bailian key covers speech recognition, translation and image recognition; no addresses to fill in. Tick **International** for keys from the international site. The three models are under **Models** and can be changed.
-   - **OpenAI-compatible**: fill in the endpoint, key and model separately for speech recognition, translation and image recognition (e.g. DeepSeek, OpenAI, OpenRouter); speech recognition needs a Whisper-style `/audio/transcriptions` endpoint.
+   - **Bailian** (recommended): one Bailian key covers speech recognition and translation; no addresses to fill in. Tick **International** for keys from the international site. The two models are under **Models** and can be changed.
+   - **OpenAI-compatible**: fill in the endpoint, key and model separately for speech recognition and translation (e.g. DeepSeek, OpenAI, OpenRouter); speech recognition needs a Whisper-style `/audio/transcriptions` endpoint.
 3. **Turn on OSC in VRChat**: Action Menu → `Options` → `OSC` → `Enable`.
-4. **Set your languages**: set the target language on the **Self translation** page (for example `ja` or `en`), and the language you want to read on the **Translate others** and **Translate screen** pages (for example `en`).
+4. **Set your languages**: set the target language on the **Self translation** page (for example `ja` or `en`), and the language you want to read on the **Translate others** and **Spatial capture translation** pages (for example `en`).
 5. **Start**: start the modes you need from the service card in the top right, or click **Start all**. Click **Overlay** on the right of each row when you want to see the translations.
 
 Stop the service when you are not using it, so it doesn't keep using your recognition quota.
@@ -119,7 +125,7 @@ Stop the service when you are not using it, so it doesn't keep using your recogn
 ## Data and privacy
 
 - API keys are stored only in the program on your PC. They are never written into preset files and never sent anywhere except to the matching service provider. If you choose to include keys when exporting a preset, they are stored in the file as plain text — only use such files between your own PCs.
-- Your voice, screenshots and text are only sent to the recognition / translation / image recognition services you configure (plus Google Translate when **Reverse Translation** is enabled).
+- Voice and text go to the recognition and translation services you configure. VR spatial captures are processed locally (plus Google Translate when **Reverse Translation** is enabled).
 - Presets, hot words, terms, VR settings, plugins and personalization are stored in the install folder and are kept when you upgrade.
 - Plugins run inside the Ganlan Translate process and can read and write files and use the network. Do not install plugins from unknown sources.
 
@@ -159,19 +165,11 @@ The key and the **International** checkbox don't match: leave **International** 
 </details>
 
 <details>
-<summary><b>Screen capture fails / the hotkey does nothing</b></summary>
-
-- The capture doesn't work while VRChat is in exclusive fullscreen. Use windowed or borderless mode.
-- Another program may be using the hotkey. Choose a different one on the **Translate screen** page, then restart the screen mode. Without a hotkey you can still use the camera button on the overlay.
-
-</details>
-
-<details>
 <summary><b>No subtitles on my wrist in VR</b></summary>
 
-- **Display** in the main window must be set to VR, and the top right must show "VR connected".
+- Open the VR controls in the main window and check for "VR connected".
 - By default the wrist cards only appear when you raise your wrist: palm down, then look at the back of your hand.
-- On the Ganlan Translate page of the SteamVR dashboard, make sure **Wrist** isn't set to **Off**.
+- If the overlay is collapsed, point the controller at the small **Show** button.
 
 </details>
 
@@ -199,7 +197,7 @@ Don't run the installed version and the source version at the same time. They fi
 The installer is our own (`installer/`: a C# shell with a web UI). You need the [.NET SDK 8](https://dotnet.microsoft.com/download) and the .NET Framework 4.7.1 (or later) Developer Pack. The first build downloads Microsoft's WebView2 SDK from nuget.org.
 
 ```bash
-.venv\Scripts\python -m PyInstaller GanlanTranslate.spec --noconfirm --distpath build_installer\dist --workpath build_installer\work
+.venv\Scripts\python scripts\build_dev_exe.py
 .venv\Scripts\python installer\build.py
 ```
 
@@ -213,8 +211,8 @@ The installer is written to `build_installer\GanlanTranslate-Setup-<version>.exe
 | `qt_ui/`, `run_ui.py` | Desktop window and tray |
 | `main.py`, `recognition_handler.py` | Self translation |
 | `others_pipeline.py`, `speaker_id.py` | Translate others, speaker labels |
-| `screen_translation.py` | Translate screen |
-| `vr_overlay/`, `vr_bridge.py` | SteamVR wrist subtitles and dashboard page |
+| `spatial_translation.py` | Spatial capture translation |
+| `vr_overlay/`, `vr_bridge.py` | SteamVR subtitle overlay and in-overlay settings |
 | `plugin_manager.py`, `docs/插件开发.md`, `docs/plugin-example/`, `docs/plugin-voice-control/` | Plugins: loading and management, developer guide, example plugin, Voice Control plugin |
 | `personalization.py`, `ui/static/js/personalize.js`, `ui/static/js/theme.js` | Personalization: colors, home image and text |
 | `log_tools.py` | Log export and **Analyze errors** |

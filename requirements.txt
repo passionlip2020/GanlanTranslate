@@ -46,7 +46,9 @@ vrchat_oscquery @ git+https://github.com/theepicsnail/vrchat_oscquery@main
 pywebview>=6.2.1,<7.0
 PySide6>=6.6,<7
 # SteamVR 附属程序（vr_overlay/）
-openvr>=2.0
+Pillow
+numpy
+-r requirements-vr-spatial.txt
 
 # Local ASR is intentionally split into requirements-local-asr.txt
 # so the standard build does not pull in heavy on-device dependencies.

@@ -27,7 +27,7 @@ COMMON_RUNTIME_MODULES = (
 
 ENGINE_RUNTIME_MODULES = {
     "sensevoice": ("kaldi_native_fbank",),
-    "qwen3-asr": ("gguf",),
+    "qwen3-asr": ("gguf", "pydub", "audioop"),
 }
 
 
@@ -76,6 +76,11 @@ def get_common_runtime_issues() -> List[str]:
 def get_engine_runtime_issues(engine: str) -> List[str]:
     issues = get_common_runtime_issues()
     issues.extend(_missing_modules(ENGINE_RUNTIME_MODULES.get(engine, ())))
+    if engine == "qwen3-asr":
+        from .model_manager import qwen_llama_runtime_dir
+
+        if qwen_llama_runtime_dir() is None:
+            issues.append("llama.cpp Vulkan")
     return sorted(set(issues))
 
 

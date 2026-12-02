@@ -16,16 +16,19 @@ from qt_ui.main_window import MainWindow, load_app_icon, release_persistent_prof
 
 _app: Optional[QApplication] = None
 _window: Optional[MainWindow] = None
+_snip_manager = None
 
 # 销毁 profile 后等 Chromium 的存储线程把 localStorage 写完再结束事件循环
 _STORAGE_FLUSH_WAIT_MS = 1200
 
 
 class _ShowBridge(QObject):
-    """托盘线程、Flask 线程都会要求显示窗口 / 退出；用信号转到 Qt 主线程再操作窗口。"""
+    """托盘线程、Flask 线程都会要求显示窗口 / 退出 / 框选截屏；用信号转到 Qt 主线程再操作窗口。"""
 
     show_requested = Signal()
     quit_requested = Signal()
+    snip_requested = Signal()
+    hotkey_changed = Signal(str)
 
 
 _bridge: Optional[_ShowBridge] = None
@@ -49,6 +52,11 @@ def _quit_now_into(loop) -> None:
     if _quitting:
         return
     _quitting = True
+    if _snip_manager is not None:
+        try:
+            _snip_manager.close_all()
+        except Exception:
+            pass
     if _window is not None:
         try:
             _window.release_web_view()
@@ -93,6 +101,32 @@ def request_quit() -> bool:
     return True
 
 
+def trigger_desktop_snip() -> bool:
+    """线程安全：在 Qt 主线程拉起桌面拉框选区截屏翻译。"""
+    if _bridge is None or _snip_manager is None:
+        return False
+    _bridge.snip_requested.emit()
+    return True
+
+
+def update_desktop_hotkey(hotkey: str) -> bool:
+    """线程安全：在 Qt 主线程重新注册桌面拉框全局快捷键。"""
+    if _bridge is None or _window is None:
+        return False
+    _bridge.hotkey_changed.emit(str(hotkey or "Alt+Shift+Q"))
+    return True
+
+
+def _trigger_snip_now() -> None:
+    if _snip_manager is not None:
+        _snip_manager.trigger_snip()
+
+
+def _update_hotkey_now(hotkey: str) -> None:
+    if _window is not None and hasattr(_window, "register_desktop_hotkey"):
+        _window.register_desktop_hotkey(hotkey)
+
+
 def run_qt_app(
     url: str = "http://127.0.0.1:5001/",
     on_quit: Optional[Callable[[], None]] = None,
@@ -105,7 +139,7 @@ def run_qt_app(
     tray_title：给了就建托盘图标（qt_ui.tray），按 × 只隐藏到托盘；托盘没起来时按 × 就退出。
     tray_hidden_message：第一次隐藏到托盘时弹的通知文字。
     """
-    global _app, _window, _bridge
+    global _app, _window, _bridge, _snip_manager
 
     os.environ.setdefault("QT_ENABLE_HIGHDPI_SCALING", "1")
 
@@ -121,6 +155,20 @@ def run_qt_app(
     _bridge = _ShowBridge()
     _bridge.show_requested.connect(_show_now)
     _bridge.quit_requested.connect(_quit_now)
+    _bridge.snip_requested.connect(_trigger_snip_now)
+    _bridge.hotkey_changed.connect(_update_hotkey_now)
+
+    try:
+        from qt_ui.snip_overlay import DesktopSnipManager
+
+        def _get_spatial_runtime():
+            import ui.app as ui_app_module
+            return ui_app_module.spatial_runtime
+
+        _snip_manager = DesktopSnipManager(_get_spatial_runtime)
+    except Exception as exc:
+        print(f"[desktop-snip] 初始化桌面拉框翻译失败: {exc!r}")
+        _snip_manager = None
 
     tray = None
     if tray_title:

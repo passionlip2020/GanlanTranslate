@@ -179,20 +179,31 @@ class IPCClient:
             except Exception:
                 pass
 
-    async def send_message(self, text: str, ongoing: bool):
+    async def send_message(self, text: str, ongoing: bool, *, guard=None):
         if not self.is_connected():
-            return
+            return False
 
+        written = False
         try:
             msg = GanlanMessage(text=text, ongoing=ongoing)
             line = serialize_message(msg)
             async with self._lock:
-                if self._writer is not None:
-                    self._writer.write(line.encode("utf-8"))
-                    await self._writer.drain()
+                writer = self._writer
+                if writer is None:
+                    return False
+                if guard is None:
+                    writer.write(line.encode("utf-8"))
+                else:
+                    with guard() as current:
+                        if not current:
+                            return False
+                        writer.write(line.encode("utf-8"))
+                written = True
+                await writer.drain()
         except Exception as e:
             logger.error("[IPC] Failed to send message: %s", e)
             await self._on_disconnect()
+        return written
 
     async def set_typing(self, typing: bool):
         if not self.is_connected():

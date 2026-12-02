@@ -135,6 +135,10 @@ class CustomAudioRecognizer(SpeechRecognizer):
         with self._buffer_lock:
             self._buffer.extend(data)
 
+    def discard_pending_audio(self) -> None:
+        with self._buffer_lock:
+            self._buffer.clear()
+
     def _flush_locked(self) -> None:
         """把已缓存的音频作为一段送入模型。"""
         with self._buffer_lock:
@@ -372,6 +376,10 @@ class CustomSttRecognizer(SpeechRecognizer):
             return
         with self._buffer_lock:
             self._buffer.extend(data)
+
+    def discard_pending_audio(self) -> None:
+        with self._buffer_lock:
+            self._buffer.clear()
 
     def _flush_locked(self) -> None:
         with self._buffer_lock:

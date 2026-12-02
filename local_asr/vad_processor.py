@@ -229,10 +229,13 @@ class VADProcessor:
     def _flush_segment(self) -> np.ndarray | None:
         if not self._speech_buffer:
             return None
-        if len(self._confidence_history) >= 4:
+        active_history = self._confidence_history
+        if 0 < self._silence_counter < len(active_history):
+            active_history = active_history[:-self._silence_counter]
+        if len(active_history) >= 4:
             effective_threshold = self.threshold if self.mode == "silero" else 0.5
-            voiced = sum(1 for confidence in self._confidence_history if confidence >= effective_threshold)
-            density = voiced / len(self._confidence_history)
+            voiced = sum(1 for confidence in active_history if confidence >= effective_threshold)
+            density = voiced / len(active_history)
             if density < 0.25:
                 logger.debug(
                     "Low speech density %.0f%%, discarding %.1fs",

@@ -58,9 +58,11 @@ class QwenMTAPI(BaseTranslationAPI):
 
     def _build_client(self) -> OpenAI:
         client_kwargs = {"api_key": self.api_key, "base_url": self.base_url}
-        if self.proxy_url:
+        if self.proxy_url or self._explicit_proxy_url is not None:
             import httpx
-            client_kwargs["http_client"] = httpx.Client(proxy=self.proxy_url)
+            client_kwargs["http_client"] = httpx.Client(
+                proxy=self.proxy_url or None, trust_env=self._explicit_proxy_url is None,
+            )
         return OpenAI(**client_kwargs)
 
     def _close_client(self) -> None:
@@ -79,6 +81,9 @@ class QwenMTAPI(BaseTranslationAPI):
             self._close_client()
             self.proxy_url = current_proxy
             self.client = self._build_client()
+
+    def close(self) -> None:
+        self._close_client()
 
     def _get_language_code(self, lang_code: str) -> str:
         code = lang_code.lower()

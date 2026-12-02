@@ -16,6 +16,7 @@ from ._config import TranslationConfig
 from .api.base import BaseTranslationAPI
 from .api.google_dictionary import GoogleDictionaryAPI
 from .api.google_web import GoogleWebAPI
+from .api.local_llm import LocalLLMAPI
 from .api.openrouter import OpenRouterAPI, OpenRouterStreamingAPI
 from .api.qwen_mt import QwenMTAPI
 from .core.context_aware import ContextAwareTranslator
@@ -31,6 +32,7 @@ TRANSLATION_API_CLASS_REGISTRY: dict[str, type[BaseTranslationAPI]] = {
     "openrouter": OpenRouterAPI,
     "openrouter_streaming": OpenRouterStreamingAPI,
     "qwen_mt": QwenMTAPI,
+    "local_llm": LocalLLMAPI,
 }
 
 DEFAULT_API_TYPE = "openrouter_streaming"
@@ -106,6 +108,17 @@ def _primary_config_signature(cfg: TranslationConfig) -> tuple:
             ]
         )
 
+    if api_type == "local_llm":
+        signature.extend([
+            ("local_translation_model", cfg.local_translation_model),
+            ("local_translation_custom_path", cfg.local_translation_custom_path),
+            ("local_translation_n_gpu_layers", cfg.local_translation_n_gpu_layers),
+            ("local_translation_n_ctx", cfg.local_translation_n_ctx),
+            ("llm_formality", cfg.llm_formality),
+            ("llm_style", cfg.llm_style),
+            ("terminology_enabled", cfg.terminology_enabled),
+        ])
+
     return tuple(signature)
 
 
@@ -138,10 +151,12 @@ def _build_api(api_class: type[BaseTranslationAPI], cfg: TranslationConfig) -> B
     kwargs: dict = {}
 
     # Common: proxy
-    if cfg.proxy_url:
+    if cfg.proxy_url is not None:
         kwargs["proxy_url"] = cfg.proxy_url
 
     if issubclass(api_class, (OpenRouterAPI, OpenRouterStreamingAPI)):
+        if not cfg.llm_model or not cfg.llm_model.strip():
+            raise ValueError("LLM translation model not configured.")
         kwargs["base_url"] = cfg.llm_base_url
         kwargs["model"] = cfg.llm_model
         kwargs["api_key"] = cfg.llm_api_key or cfg.openai_api_key
@@ -159,6 +174,13 @@ def _build_api(api_class: type[BaseTranslationAPI], cfg: TranslationConfig) -> B
         kwargs["api_key"] = cfg.dashscope_api_key
         kwargs["use_international"] = cfg.use_international_endpoint
 
+    elif issubclass(api_class, LocalLLMAPI):
+        kwargs.update(
+            model=cfg.local_translation_model, custom_path=cfg.local_translation_custom_path,
+            n_gpu_layers=cfg.local_translation_n_gpu_layers, n_ctx=cfg.local_translation_n_ctx,
+            formality=cfg.llm_formality, style=cfg.llm_style,
+        )
+
     elif issubclass(api_class, GoogleDictionaryAPI):
         kwargs["proxy_url"] = cfg.proxy_url
 
@@ -168,13 +190,46 @@ def _build_api(api_class: type[BaseTranslationAPI], cfg: TranslationConfig) -> B
     return api_class(**kwargs)
 
 
+def _cloud_chat_configured(cfg: TranslationConfig):
+    return bool((cfg.llm_api_key or cfg.openai_api_key) and cfg.llm_base_url and cfg.llm_model)
+
+
+def dictation_chat_request(cfg: TranslationConfig):
+    if not _cloud_chat_configured(cfg):
+        return None
+
+    def request(messages, *, timeout, max_tokens):
+        api = _build_api(OpenRouterAPI, cfg)
+        with api.client:
+            return api.request_chat_once(messages, timeout=timeout, max_tokens=max_tokens)
+
+    return request
+
+
+def correction_json_request(cfg: TranslationConfig):
+    """Provide an on-demand correction request when speech-only mode has no translator."""
+    if (
+        cfg.translation_api_type not in ("openrouter", "openrouter_streaming")
+        or not _cloud_chat_configured(cfg)
+    ):
+        return None
+
+    def request(original, instruction):
+        api = _build_api(OpenRouterAPI, cfg)
+        with api.client:
+            return api.request_correction_json(original, instruction)
+
+    return request
+
+
 def _build_context_translator(
     api_class: type[BaseTranslationAPI],
     target_language: str,
     cfg: TranslationConfig,
     terminology_manager=None,
+    shared_api=None,
 ) -> tuple[BaseTranslationAPI, ContextAwareTranslator]:
-    api_instance = _build_api(api_class, cfg)
+    api_instance = shared_api if shared_api is not None else _build_api(api_class, cfg)
     translator = ContextAwareTranslator(
         translation_api=api_instance,
         max_context_size=cfg.translation_context_size,
@@ -183,6 +238,18 @@ def _build_context_translator(
         terminology_manager=terminology_manager if cfg.terminology_enabled else None,
     )
     return api_instance, translator
+
+
+def build_spatial_translator(cfg: TranslationConfig) -> ContextAwareTranslator:
+    """Build a translation-only client with its own context and transport."""
+    api_class = _get_api_class(cfg.translation_api_type)
+    if api_class is OpenRouterStreamingAPI:
+        api_class = OpenRouterAPI
+    _, translator = _build_context_translator(
+        api_class, cfg.target_language, cfg,
+        get_terminology_manager() if cfg.terminology_enabled else None,
+    )
+    return translator
 
 
 # ── State helpers (for host-app state objects) ────────────────────────
@@ -250,15 +317,29 @@ def ensure_secondary_translator(
     api_class = _get_api_class(cfg.translation_api_type)
     tm = get_terminology_manager()
     state.secondary_translation_api, state.secondary_translator = _build_context_translator(
-        api_class, target_language, cfg, tm,
+        api_class, target_language, cfg, tm, shared_api=_shared_local_api(state),
     )
     state.secondary_target_language = target_language
     logger.info("Secondary translator created: %s", target_language)
     return True
 
 
+def _shared_local_api(state):
+    api = getattr(state, "translation_api", None)
+    return api if isinstance(api, LocalLLMAPI) else None
+
+
+def close_local_translation(state) -> None:
+    api = _shared_local_api(state)
+    if api is not None:
+        api.close()
+
+
 def reinitialize_translator(state, cfg: TranslationConfig) -> None:
     """(Re)initialise all translator instances on *state* from *cfg*."""
+    callback = getattr(state, "recognition_callback", None)
+    if callback is not None:
+        callback.invalidate_correction()
     if is_streaming_translation_mode(cfg.translation_api_type):
         cfg.translate_partial_results = True
 
@@ -266,29 +347,38 @@ def reinitialize_translator(state, cfg: TranslationConfig) -> None:
     api_class = _get_api_class(cfg.translation_api_type)
     tm = get_terminology_manager()
 
-    # Primary
-    state.translation_api, state.translator = _build_context_translator(
+    if cfg.translation_api_type != "local_llm" and _shared_local_api(state) is not None:
+        # Retire the offline backend even if cloud credentials are missing.
+        close_local_translation(state)
+        for attr in TRANSLATOR_CONTEXT_ATTRS:
+            setattr(state, attr, None)
+        state.translation_api = state.secondary_translation_api = state.backwards_translation_api = None
+        state._primary_translation_config_signature = None
+
+    primary_api, primary = _build_context_translator(
         api_class, cfg.target_language, cfg, tm,
     )
 
-    # Secondary
-    state.secondary_translation_api = None
-    state.secondary_translator = None
+    shared_api = primary_api if isinstance(primary_api, LocalLLMAPI) else None
+    secondary_api = secondary = None
     secondary_target = _normalize_optional_language_code(cfg.secondary_target_language)
     if secondary_target:
-        state.secondary_translation_api, state.secondary_translator = _build_context_translator(
-            api_class, secondary_target, cfg, tm,
+        secondary_api, secondary = _build_context_translator(
+            api_class, secondary_target, cfg, tm, shared_api=shared_api,
         )
 
-    # Backwards (always Google Dictionary)
-    state.backwards_translation_api = _build_api(GoogleDictionaryAPI, cfg)
-    state.backwards_translator = ContextAwareTranslator(
-        translation_api=state.backwards_translation_api,
+    backwards_api = shared_api or _build_api(GoogleDictionaryAPI, cfg)
+    backwards = ContextAwareTranslator(
+        translation_api=backwards_api,
         max_context_size=6,
         target_language="en",
         context_aware=False,
     )
 
+    close_local_translation(state)
+    state.translation_api, state.translator = primary_api, primary
+    state.secondary_translation_api, state.secondary_translator = secondary_api, secondary
+    state.backwards_translation_api, state.backwards_translator = backwards_api, backwards
     state.translation_api_type = cfg.translation_api_type
     state.target_language = cfg.target_language
     state.secondary_target_language = secondary_target
@@ -327,6 +417,8 @@ def update_secondary_translator(state, cfg: TranslationConfig) -> None:
         api_class = _get_api_class(cfg.translation_api_type)
         state.secondary_translation_api, state.secondary_translator = _build_context_translator(
             api_class, new_secondary, cfg,
+            get_terminology_manager() if cfg.translation_api_type == "local_llm" else None,
+            shared_api=_shared_local_api(state),
         )
 
     state.secondary_target_language = new_secondary
@@ -347,6 +439,7 @@ def translate_with_backend(
     context_prefix: str = "",
     record_history: bool = True,
     include_history: bool = True,
+    exclude_utterance_id: Optional[str] = None,
 ) -> str:
     """Translate *text* with *translator_instance*."""
     translate_kwargs = {
@@ -359,6 +452,8 @@ def translate_with_backend(
     }
     if previous_translation is not None:
         translate_kwargs["previous_translation"] = previous_translation
+    if exclude_utterance_id is not None:
+        translate_kwargs["exclude_utterance_id"] = exclude_utterance_id
     if previous_source_text is not None:
         translate_kwargs["previous_source_text"] = previous_source_text
     if detected_source_language is not None:
@@ -377,13 +472,17 @@ def reverse_translation(
     translated_text: str,
     source_language: str,
     target_language: str,
+    *,
+    record_history: bool = True,
 ) -> Optional[str]:
     """Reverse-translate the result (e.g. for verification display)."""
     try:
+        options = {} if record_history else {"record_history": False}
         result = backwards_translator.translate(
             translated_text,
             source_language=source_language,
             target_language=target_language,
+            **options,
         )
         return result
     except Exception as e:

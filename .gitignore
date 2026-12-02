@@ -36,6 +36,7 @@ local_asr/vendor/**/*.so
 local_asr/vendor/qwen_asr_gguf/inference_old/
 
 local_asr_models/
+/local_asr/models/qwen_llama_vulkan_bin/
 /.sisyphus
 
 # 本机运行产生的文件（日志、缓存、用户数据）
@@ -65,3 +66,10 @@ CLAUDE.md
 # 个性化（1.1.2）：开发版跑出来的配色、首页图片
 /personalization.json
 /personalization/
+
+# 额外本机私密配置与开发期实验探针
+.env.*
+hot_words_private/
+terminology_private/
+experiments/
+vr_overlay/data/user_lexicon.json

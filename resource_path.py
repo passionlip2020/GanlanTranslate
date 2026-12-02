@@ -4,6 +4,9 @@
 """
 import os
 import sys
+import shutil
+from pathlib import Path
+from tempfile import NamedTemporaryFile
 
 
 def get_resource_path(relative_path: str) -> str:
@@ -92,6 +95,42 @@ def get_user_data_path(relative_path: str = '') -> str:
     return base_path
 
 
+def get_persistent_data_path(relative_path: str = '') -> str:
+    """Return a per-user path outside the executable and build directories."""
+    override = os.environ.get('GANLAN_PERSISTENT_DATA_DIR')
+    if override:
+        base = Path(override).expanduser().absolute()
+    elif sys.platform == 'win32':
+        app_data = os.environ.get('LOCALAPPDATA') or os.environ.get('APPDATA')
+        base = (Path(app_data) if app_data else Path.home() / 'AppData' / 'Local') / 'GanlanTranslate'
+    else:
+        base = Path.home() / '.local' / 'share' / 'GanlanTranslate'
+    return str(base / relative_path)
+
+
+def get_writable_user_file(relative_path: str) -> str:
+    """Seed persistent files from older installations on first use."""
+    legacy = Path(get_user_data_path(relative_path))
+    if not getattr(sys, 'frozen', False):
+        return str(legacy)
+    destination = Path(get_persistent_data_path(relative_path))
+    if not destination.exists() and legacy.is_file():
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        with NamedTemporaryFile(dir=destination.parent, delete=False) as staging:
+            temporary = Path(staging.name)
+        try:
+            shutil.copyfile(legacy, temporary)
+            if os.name == 'nt':
+                temporary.rename(destination)
+            else:
+                os.link(temporary, destination)
+        except FileExistsError:
+            pass
+        finally:
+            temporary.unlink(missing_ok=True)
+    return str(destination)
+
+
 # 便捷函数
 def get_hot_words_path(filename: str) -> str:
     """获取公共热词文件路径"""
@@ -100,7 +139,7 @@ def get_hot_words_path(filename: str) -> str:
 
 def get_hot_words_private_path(filename: str) -> str:
     """获取私人热词文件路径（可写）"""
-    return get_user_data_path(os.path.join('hot_words_private', filename))
+    return get_writable_user_file(os.path.join('hot_words_private', filename))
 
 
 def get_ui_template_path(filename: str) -> str:

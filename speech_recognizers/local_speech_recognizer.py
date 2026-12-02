@@ -1,8 +1,8 @@
 from __future__ import annotations
 
+from collections import deque
 from concurrent.futures import Future, ThreadPoolExecutor
 import logging
-import queue
 import threading
 import time
 from typing import Optional
@@ -33,20 +33,24 @@ class LocalSpeechRecognizer(SpeechRecognizer):
         sample_rate: int = 16000,
         source_language: str = "auto",
         corpus_text: str | None = None,
+        *,
+        engine: str = "sensevoice",
     ) -> None:
         self._callback = callback
         self._sample_rate = sample_rate
         self._source_language = source_language
-        self._engine_name = getattr(config, "LOCAL_ASR_ENGINE", "sensevoice")
-        self._audio_queue: queue.Queue[bytes] = queue.Queue(maxsize=128)
+        self._engine_name = engine
         self._worker: threading.Thread | None = None
         self._asr_executor: ThreadPoolExecutor | None = None
         self._active_transcribe_future: Future | None = None
         self._waiting_partial_audio: np.ndarray | None = None
-        self._waiting_final_audio: np.ndarray | None = None
+        self._waiting_final_audio: deque[np.ndarray] = deque()
         self._running = False
         self._paused = False
         self._lock = threading.RLock()
+        self._audio_chunks: deque[bytes] = deque(maxlen=128)
+        self._audio_cond = threading.Condition(self._lock)
+        self._transcription_idle = threading.Condition(self._lock)
         self._engine = None
         self._vad = self._create_vad()
         self._pending_samples = np.array([], dtype=np.float32)
@@ -54,6 +58,7 @@ class LocalSpeechRecognizer(SpeechRecognizer):
         self._last_partial_time = 0.0
         self._last_request_id = f"local-{self._engine_name}"
         self._stream_id = 0
+        self._output_generation = 0
         self._corpus_text = (corpus_text or "").strip()
 
     def _input_cap_samples(self) -> int:
@@ -145,38 +150,42 @@ class LocalSpeechRecognizer(SpeechRecognizer):
             return None
         return text, result
 
-    def _on_transcription_done(self, future: Future, *, stream_id: int, is_final: bool) -> None:
+    def _on_transcription_done(self, future: Future, *, stream_id: int, is_final: bool, generation: int) -> None:
         try:
             payload = future.result()
-        except Exception as exc:  # pragma: no cover - runtime safety
+        except Exception as exc:
             logger.exception("Local ASR transcription failed")
-            self._callback.on_error(exc)
+            try:
+                self._callback.on_error(exc)
+            except Exception:
+                logger.exception("Local ASR error callback failed")
             payload = None
 
-        if payload is not None:
-            text, raw = payload
-            with self._lock:
-                if is_final:
-                    self._last_partial_text = ""
-                    self._stream_id += 1
-                    self._emit_result(text, is_final=True, raw=raw)
-                elif stream_id == self._stream_id and text != self._last_partial_text:
-                    self._last_partial_text = text
-                    self._emit_result(text, is_final=False, raw=raw)
-
-        with self._lock:
-            self._try_start_transcribe_locked()
+        with self._transcription_idle:
+            try:
+                if payload is not None and generation == self._output_generation:
+                    text, raw = payload
+                    if is_final:
+                        self._last_partial_text = ""
+                        self._stream_id += 1
+                        self._emit_result(text, is_final=True, raw=raw)
+                    elif stream_id == self._stream_id and text != self._last_partial_text:
+                        self._last_partial_text = text
+                        self._emit_result(text, is_final=False, raw=raw)
+            finally:
+                self._active_transcribe_future = None
+                self._try_start_transcribe_locked()
+                self._transcription_idle.notify_all()
 
     def _try_start_transcribe_locked(self) -> None:
         if self._asr_executor is None:
             return
         fut = self._active_transcribe_future
-        if fut is not None and not fut.done():
+        if fut is not None:
             return
 
-        if self._waiting_final_audio is not None:
-            audio = self._waiting_final_audio
-            self._waiting_final_audio = None
+        if self._waiting_final_audio:
+            audio = self._waiting_final_audio.popleft()
             is_final = True
         elif self._waiting_partial_audio is not None:
             audio = self._waiting_partial_audio
@@ -187,12 +196,14 @@ class LocalSpeechRecognizer(SpeechRecognizer):
             return
 
         stream_id = self._stream_id
+        generation = self._output_generation
         self._active_transcribe_future = self._asr_executor.submit(self._transcribe, audio, is_final=is_final)
         self._active_transcribe_future.add_done_callback(
-            lambda done_future, _sid=stream_id, _fin=is_final: self._on_transcription_done(
+            lambda done_future: self._on_transcription_done(
                 done_future,
-                stream_id=_sid,
-                is_final=_fin,
+                stream_id=stream_id,
+                is_final=is_final,
+                generation=generation,
             )
         )
 
@@ -207,7 +218,8 @@ class LocalSpeechRecognizer(SpeechRecognizer):
                     thread_name_prefix="ganlan-local-asr",
                 )
             if is_final:
-                self._waiting_final_audio = copy
+                self._waiting_partial_audio = None
+                self._waiting_final_audio.append(copy)
             else:
                 self._waiting_partial_audio = copy
             self._try_start_transcribe_locked()
@@ -215,7 +227,7 @@ class LocalSpeechRecognizer(SpeechRecognizer):
     def _maybe_emit_partial(self) -> None:
         if not getattr(config, "LOCAL_INCREMENTAL_ASR", True):
             return
-        if self._audio_queue.qsize() >= 8:
+        if len(self._audio_chunks) >= 8:
             return
         peek = self._vad.peek_buffer()
         if peek is None:
@@ -253,15 +265,10 @@ class LocalSpeechRecognizer(SpeechRecognizer):
         self._pending_samples = samples[offset:].copy()
 
     def _drain_queue_locked(self) -> None:
-        buffered: list[np.ndarray] = []
-        while True:
-            try:
-                data = self._audio_queue.get_nowait()
-            except queue.Empty:
-                break
-            buffered.append(self._pcm_to_float32(data))
-        if buffered:
-            self._feed_samples(np.concatenate(buffered))
+        if self._audio_chunks:
+            samples = self._pcm_to_float32(b"".join(self._audio_chunks))
+            self._audio_chunks.clear()
+            self._feed_samples(samples)
 
     def _finalize_current_segment_locked(self) -> None:
         if self._pending_samples.size:
@@ -284,22 +291,27 @@ class LocalSpeechRecognizer(SpeechRecognizer):
 
     def _worker_loop(self) -> None:
         try:
-            while self._running:
-                try:
-                    data = self._audio_queue.get(timeout=0.2)
-                except queue.Empty:
-                    continue
-                if self._paused:
-                    continue
-                samples = self._pcm_to_float32(data)
-                with self._lock:
-                    self._feed_samples(samples)
+            while True:
+                with self._audio_cond:
+                    if not self._audio_cond.wait_for(
+                        lambda: not self._running or (not self._paused and self._audio_chunks),
+                        timeout=0.2,
+                    ):
+                        continue
+                    if not self._running:
+                        return
+                    data = self._audio_chunks.popleft()
+                    self._feed_samples(self._pcm_to_float32(data))
         except Exception as exc:  # pragma: no cover - runtime safety
             logger.exception("Local ASR worker failed")
             self._callback.on_error(exc)
 
     def set_callback(self, callback: SpeechRecognitionCallback) -> None:
         self._callback = callback
+
+    def prepare(self) -> None:
+        with self._lock:
+            self._ensure_engine()
 
     def start(self) -> None:
         with self._lock:
@@ -311,7 +323,7 @@ class LocalSpeechRecognizer(SpeechRecognizer):
             self._stream_id = 0
             self._last_partial_text = ""
             self._waiting_partial_audio = None
-            self._waiting_final_audio = None
+            self._waiting_final_audio.clear()
             self._active_transcribe_future = None
             if self._asr_executor is None:
                 self._asr_executor = ThreadPoolExecutor(
@@ -324,19 +336,21 @@ class LocalSpeechRecognizer(SpeechRecognizer):
 
     def stop(self) -> None:
         with self._lock:
+            self._running = False
             self._drain_queue_locked()
             self._finalize_current_segment_locked()
-            self._running = False
             self._paused = False
+            self._audio_cond.notify_all()
         if self._worker is not None:
             self._worker.join(timeout=5.0)
             self._worker = None
         if self._asr_executor is not None:
+            self.flush_pending()
             self._asr_executor.shutdown(wait=True)
             self._asr_executor = None
         self._active_transcribe_future = None
         self._waiting_partial_audio = None
-        self._waiting_final_audio = None
+        self._waiting_final_audio.clear()
         with self._lock:
             if self._engine is not None:
                 try:
@@ -347,26 +361,39 @@ class LocalSpeechRecognizer(SpeechRecognizer):
             self._callback.on_session_stopped()
 
     def send_audio_frame(self, data: bytes) -> None:
-        if not self._running or self._paused or not data:
-            return
-        try:
-            self._audio_queue.put_nowait(data)
-        except queue.Full:
-            try:
-                _ = self._audio_queue.get_nowait()
-            except queue.Empty:
-                pass
-            self._audio_queue.put_nowait(data)
+        with self._audio_cond:
+            if not self._running or self._paused or not data:
+                return
+            self._audio_chunks.append(data)
+            self._audio_cond.notify()
 
     def pause(self) -> None:
         with self._lock:
             self._paused = True
             self._drain_queue_locked()
             self._finalize_current_segment_locked()
+            self._audio_cond.notify_all()
+
+    def discard_pending_audio(self) -> None:
+        with self._lock:
+            self._output_generation += 1
+            self._audio_chunks.clear()
+            self._waiting_partial_audio = None
+            self._waiting_final_audio.clear()
+            self._pending_samples = np.array([], dtype=np.float32)
+            self._vad.reset()
+
+    def flush_pending(self, timeout: float = 15.0) -> bool:
+        """Wait for final audio already enqueued by pause to reach the callback."""
+        with self._transcription_idle:
+            return self._transcription_idle.wait_for(
+                lambda: self._active_transcribe_future is None, timeout=timeout,
+            )
 
     def resume(self) -> None:
         with self._lock:
             self._paused = False
+            self._audio_cond.notify()
 
     def get_last_request_id(self) -> Optional[str]:
         return self._last_request_id

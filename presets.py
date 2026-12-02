@@ -24,11 +24,15 @@ PRESETS_SCHEMA_VERSION = 1
 # 推荐放入预设的字段白名单。安全起见 API Key 等敏感字段不进预设；
 # 用户每次使用预设时单独填入或从当前运行值带入。
 DEFAULT_PRESET_FIELDS = [
-    "PREFERRED_ASR_BACKEND",
+    "ASR_MODEL",
+    "OTHERS_ASR_MODEL",
     "QWEN_AUDIO3_ASR_MODEL",
     "SOURCE_LANGUAGE",
     "TARGET_LANGUAGE",
     "SECONDARY_TARGET_LANGUAGE",
+    "SELF_CORRECTION_MODE",
+    "SELF_CONFIRM_BEFORE_SEND",
+    "SELF_ASR_GLOSSARY_FIX_ENABLED",
     "FALLBACK_LANGUAGE",
     "ENABLE_TRANSLATION",
     "TRANSLATION_API_TYPE",
@@ -51,11 +55,14 @@ DEFAULT_PRESET_FIELDS = [
     "SMART_TARGET_LANGUAGE_FALLBACK",
     "SMART_TARGET_LANGUAGE_MIN_SAMPLES",
     "OTHERS_TARGET_LANGUAGE",
-    "SCREEN_TARGET_LANGUAGE",
-    "SCREEN_HOTKEY",
+    "SPATIAL_TARGET_LANGUAGE",
+    "SPATIAL_OCR_PROVIDER",
     "SCREEN_OCR_BASE_URL",
     "SCREEN_OCR_MODEL",
     "DISPLAY_MODE",
+    "DESKTOP_OVERLAY_ENABLED",
+    "VR_OVERLAY_ENABLED",
+    "DESKTOP_SNIP_HOTKEY",
     "PANEL_WIDTH",
     "PANEL_FLOATING_MODE",
     "ENABLE_QUICK_LANG_BAR",
@@ -83,6 +90,7 @@ DEFAULT_PRESET_FIELDS = [
     "CUSTOM_API_TIMEOUT",
     "VRCHAT_MIC_DETECTION_ENABLED",
     "VRCHAT_MIC_USER_OPEN",
+    "SYNC_VRC_MIC_STATE",
     # 1.1.2 整理：以前网页存了但白名单里没有，存预设时被悄悄丢掉的
     "LLM_STREAMING_TRANSLATION",
     "SHOW_PARTIAL_RESULTS",
@@ -104,6 +112,52 @@ MERGE_KEEP_CURRENT_IF_MISSING = True
 
 
 _presets_lock = threading.Lock()
+
+
+def _migrate_values(values: Dict[str, Any]) -> Dict[str, Any]:
+    from config import normalize_asr_model
+
+    migrated = dict(values)
+    legacy_mic_sync = migrated.pop("ENABLE_MIC_CONTROL", None)
+    if "SYNC_VRC_MIC_STATE" not in migrated and type(legacy_mic_sync) is bool:
+        migrated["SYNC_VRC_MIC_STATE"] = legacy_mic_sync
+    migrated.pop("SCREEN_TARGET_LANGUAGE", None)
+    legacy_spatial = migrated.pop("screen_translation", None)
+    current_spatial = migrated.pop("spatial", None)
+    for name, field, legacy_name in (
+        ("SPATIAL_TARGET_LANGUAGE", "target_language", "SCREEN_TARGET_LANGUAGE"),
+        ("SPATIAL_OCR_PROVIDER", "ocr_provider", "SPATIAL_OCR_PROVIDER"),
+        ("SCREEN_OCR_BASE_URL", "ocr_base_url", "SCREEN_OCR_BASE_URL"),
+        ("SCREEN_OCR_MODEL", "ocr_model", "SCREEN_OCR_MODEL"),
+    ):
+        for section, key in ((current_spatial, field), (values, name),
+                             (legacy_spatial, field), (values, legacy_name)):
+            if isinstance(section, dict) and key in section:
+                migrated[name] = section[key]
+                break
+    api = migrated.get("api")
+    if isinstance(api, dict):
+        if api.get("mode") in ("bailian", "custom"):
+            migrated.setdefault("API_MODE", api["mode"])
+        if "bailian_ocr_model" in api:
+            migrated.setdefault("BAILIAN_OCR_MODEL", api["bailian_ocr_model"])
+    legacy_engine = migrated.pop("LOCAL_ASR_ENGINE", None) or "sensevoice"
+    self_backend = migrated.pop("PREFERRED_ASR_BACKEND", migrated.get("ASR_BACKEND"))
+    migrated.pop("ASR_BACKEND", None)
+    others_backend = migrated.pop("OTHERS_ASR_BACKEND", None)
+    for field, legacy, follow in (
+        ("ASR_MODEL", self_backend, False),
+        ("OTHERS_ASR_MODEL", others_backend, True),
+    ):
+        value = migrated.get(field, legacy)
+        if value is not None:
+            try:
+                migrated[field] = normalize_asr_model(
+                    value, legacy_engine, allow_follow=follow or (field == "ASR_MODEL" and value == "")
+                )
+            except ValueError:
+                migrated.pop(field, None)
+    return migrated
 
 
 def get_presets_path() -> str:
@@ -183,7 +237,7 @@ def load_preset(name: str) -> Optional[Dict[str, Any]]:
             values = entry.get("values") or {}
             if not isinstance(values, dict):
                 return None
-            return copy.deepcopy(values)
+            return copy.deepcopy({k: v for k, v in _migrate_values(values).items() if k in DEFAULT_PRESET_FIELDS})
     return None
 
 
@@ -195,7 +249,7 @@ def save_preset(name: str, values: Dict[str, Any]) -> Dict[str, Any]:
         raise ValueError("预设内容无效")
 
     sanitized: Dict[str, Any] = {
-        k: v for k, v in values.items() if k in DEFAULT_PRESET_FIELDS
+        k: v for k, v in _migrate_values(values).items() if k in DEFAULT_PRESET_FIELDS
     }
 
     path = get_presets_path()
@@ -303,7 +357,7 @@ def import_presets(data: Any, *, overwrite: bool = True) -> Dict[str, Any]:
                 values = {k: v for k, v in entry.items() if k not in ("name", "created_at", "updated_at")}
             sanitized = {
                 k: copy.deepcopy(v)
-                for k, v in values.items()
+                for k, v in _migrate_values(values).items()
                 if k in DEFAULT_PRESET_FIELDS
             }
 
@@ -342,7 +396,8 @@ def import_presets(data: Any, *, overwrite: bool = True) -> Dict[str, Any]:
 
 def snapshot_current_to_preset_dict(source: Dict[str, Any]) -> Dict[str, Any]:
     """从完整运行配置字典中裁出白名单字段，供保存预设使用。"""
-    return {k: copy.deepcopy(source.get(k)) for k in DEFAULT_PRESET_FIELDS if k in source}
+    migrated = _migrate_values(source)
+    return {k: copy.deepcopy(migrated[k]) for k in DEFAULT_PRESET_FIELDS if k in migrated}
 
 
 def _now_iso() -> str:

@@ -4,535 +4,328 @@
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>甘岚翻译 - 迷你面板</title>
-    <style>
-        /* 迷你面板专用：浅色主题，透明圆角窗口（叠加在 VRChat 上时圆角外透明） */
-        :root {
-            /* Windows 10 上透明窗口不生效，给窗口一个和卡片协调的底色；圆角由 panel_app.py 裁窗口区域 */
-            --bg: #E9F0EA;
-            --surface: rgba(255, 255, 255, 0.92);
-            --surface-2: rgba(255, 255, 255, 0.98);
-            --primary: #1e563d;
-            --primary-soft: rgba(30, 86, 61, 0.12);
-            --text-main: #20241f;
-            --text-muted: #7a7f74;
-            --text-ongoing: #9aa095;
-            --success: #3f8f5f;
-            --danger: #c4635a;
-            --border: rgba(30, 86, 61, 0.16);
-            --shadow: 0 8px 24px rgba(40, 60, 45, 0.18);
-        }
-
-        body {
-            margin: 0;
-            padding: 8px;
-            font-family: "Inter", "PingFang SC", "Microsoft YaHei", -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
-            background-color: var(--bg);
-            color: var(--text-main);
-            display: flex;
-            height: 100vh;
-            overflow: hidden;
-            box-sizing: border-box;
-            font-size: 14px;
-            line-height: 1.45;
-            -webkit-font-smoothing: antialiased;
-        }
-
-        .container {
-            flex: 1;
-            display: flex;
-            padding: 0;
-            gap: 8px;
-            align-items: stretch;
-            min-width: 0;
-            max-width: 100%;
-        }
-
-        .main-column {
-            flex: 1 1 0%;
-            display: flex;
-            flex-direction: column;
-            gap: 6px;
-            min-width: 0;
-        }
-
-        .text-container {
-            flex: 1 1 0%;
-            display: flex;
-            flex-direction: column;
-            justify-content: center;
-            gap: 4px;
-            min-width: 0;
-            background-color: var(--surface);
-            padding: 10px 14px;
-            border-radius: 16px;
-            border: 1px solid var(--border);
-            box-shadow: var(--shadow);
-            backdrop-filter: blur(10px);
-            -webkit-backdrop-filter: blur(10px);
-            overflow: hidden;
-        }
-
-        .text-container.with-reverse {
-            justify-content: flex-start;
-            padding-top: 12px;
-            padding-bottom: 12px;
-        }
-
-        .text-line {
-            font-size: 1.05rem;
-            line-height: 1.45;
-            min-height: 24px;
-            white-space: nowrap;
-            overflow: hidden;
-            text-align: left;
-            font-feature-settings: "kern";
-        }
-
-        .text-line.hidden {
-            display: none;
-        }
-
-        .text-line.ongoing {
-            color: var(--text-ongoing);
-        }
-
-        .text-line.original {
-            font-size: 0.85em;
-            color: var(--text-muted);
-            font-family: "JetBrains Mono", Consolas, monospace;
-            letter-spacing: 0.01em;
-        }
-
-        .text-line.translated {
-            color: var(--text-main);
-            font-weight: 500;
-        }
-
-        .text-line.reverse {
-            font-size: 0.78em;
-            color: var(--text-muted);
-            font-style: italic;
-        }
-
-        .others-feed {
-            display: none;
-            flex-direction: column;
-            gap: 8px;
-            overflow-x: hidden;
-            overflow-y: auto;
-            max-height: 48%;
-            margin-bottom: 2px;
-            padding-bottom: 6px;
-            border-bottom: 1px solid var(--border);
-            flex-shrink: 0;
-        }
-
-        .others-feed.visible {
-            display: flex;
-        }
-
-        .others-utterance {
-            display: flex;
-            flex-direction: column;
-            gap: 4px;
-            min-width: 0;
-        }
-
-        .others-feed .text-line {
-            min-height: 20px;
-        }
-
-        .role-label {
-            font-size: 0.72rem;
-            line-height: 1.2;
-            color: var(--text-muted);
-            letter-spacing: 0.06em;
-            text-transform: none;
-            flex-shrink: 0;
-        }
-
-        body.role-self #others-feed {
-            display: none !important;
-        }
-
-        body.role-others #speech-text,
-        body.role-others #trans-text,
-        body.role-others #reverse-trans-text {
-            display: none !important;
-        }
-
-        body.role-others .others-feed,
-        body.role-others .others-feed.visible {
-            display: flex;
-            max-height: none;
-            flex: 1 1 auto;
-            border-bottom: none;
-            margin: 0;
-            padding: 0;
-        }
-
-        html {
-            background-color: var(--bg);
-        }
-
-        ::-webkit-scrollbar {
-            width: 8px;
-            height: 8px;
-        }
-
-        ::-webkit-scrollbar-track {
-            background: transparent;
-        }
-
-        ::-webkit-scrollbar-thumb {
-            background: rgba(30, 86, 61, 0.22);
-            border-radius: 999px;
-            border: 2px solid transparent;
-            background-clip: padding-box;
-        }
-
-        ::-webkit-scrollbar-button {
-            display: none;
-        }
-
-        .screen-feed,
-        .screen-status {
-            display: none;
-        }
-
-        body.role-screen #speech-text,
-        body.role-screen #trans-text,
-        body.role-screen #reverse-trans-text,
-        body.role-screen #others-feed {
-            display: none !important;
-        }
-
-        body.role-screen .text-container {
-            justify-content: flex-start;
-        }
-
-        body.role-screen .screen-feed {
-            display: flex;
-            flex-direction: column;
-            gap: 8px;
-            flex: 1 1 auto;
-            min-height: 0;
-            overflow-x: hidden;
-            overflow-y: auto;
-        }
-
-        body.role-screen .screen-status {
-            display: block;
-            font-size: 0.75rem;
-            line-height: 1.3;
-            color: var(--text-muted);
-            flex-shrink: 0;
-        }
-
-        body.role-screen .screen-status.error {
-            color: var(--danger);
-        }
-
-        .screen-item {
-            display: flex;
-            flex-direction: column;
-            gap: 2px;
-            min-width: 0;
-        }
-
-        .screen-feed .text-line {
-            white-space: pre-wrap;
-            word-break: break-word;
-            min-height: 0;
-        }
-
-        /* 只有屏幕悬浮窗有相机按钮；写成 body:not(...) 是为了压过后面 .btn 的 display:flex */
-        body:not(.role-screen) .btn-screen {
-            display: none;
-        }
-
-        .btn-screen.busy {
-            background-color: var(--primary-soft);
-            border-color: var(--primary);
-            color: var(--primary);
-            cursor: progress;
-        }
-
-        /* Quick language switch buttons */
-        .quick-lang-bar {
-            display: flex;
-            gap: 6px;
-            padding: 0 2px;
-            flex-shrink: 0;
-        }
-
-        .quick-lang-btn {
-            flex: 1;
-            height: 24px;
-            border: 1px solid var(--border);
-            border-radius: 12px;
-            cursor: pointer;
-            font-size: 0.78rem;
-            font-weight: 600;
-            letter-spacing: 0.04em;
-            color: var(--text-muted);
-            background: var(--surface-2);
-            transition: all 0.18s ease;
-            padding: 0 8px;
-            white-space: nowrap;
-            line-height: 22px;
-            text-align: center;
-        }
-
-        .quick-lang-btn:hover {
-            background: var(--primary-soft);
-            color: var(--primary);
-            border-color: var(--primary);
-        }
-
-        .quick-lang-btn.active {
-            background: var(--primary-soft);
-            color: var(--primary);
-            border-color: var(--primary);
-            box-shadow: 0 0 8px rgba(30, 86, 61, 0.2);
-        }
-
-        .controls {
-            display: flex;
-            flex-direction: column;
-            align-items: center;
-            justify-content: center;
-            gap: 6px;
-        }
-
-        .btn {
-            width: 40px;
-            height: 40px;
-            border: 1px solid var(--border);
-            border-radius: 50%;
-            cursor: pointer;
-            transition: all 0.2s ease;
-            color: var(--text-main);
-            box-shadow: 0 2px 8px rgba(40, 60, 45, 0.12);
-            display: flex;
-            align-items: center;
-            justify-content: center;
-            padding: 0;
-            flex-shrink: 0;
-            align-self: center;
-            line-height: 1;
-            background: var(--surface-2);
-        }
-
-        .btn svg {
-            display: block;
-        }
-
-        .btn:hover:not(.btn-disabled) {
-            transform: translateY(-1px);
-            box-shadow: 0 6px 12px rgba(40, 60, 45, 0.2);
-            border-color: var(--primary);
-        }
-
-        .btn-success {
-            background-color: var(--success);
-            border-color: var(--success);
-            color: white;
-        }
-
-        .btn-danger {
-            background-color: var(--danger);
-            border-color: var(--danger);
-            color: white;
-        }
-
-        .btn-disabled {
-            background-color: var(--surface);
-            color: var(--text-ongoing);
-            cursor: not-allowed;
-            transform: none !important;
-            box-shadow: none !important;
-            border-color: var(--border);
-        }
-
-        .btn-lock.locked {
-            background-color: var(--primary);
-            border-color: var(--primary);
-            color: white;
-        }
-
-        .btn-close {
-            color: var(--text-muted);
-        }
-
-        .btn-close:hover:not(.btn-disabled) {
-            color: var(--danger);
-            border-color: var(--danger);
-        }
-
-        .resize-handle {
-            position: fixed;
-            background: transparent;
-            z-index: 9999;
-        }
-
-        .resize-handle.left {
-            left: 0;
-            top: 0;
-            bottom: 0;
-            width: 6px;
-            cursor: ew-resize;
-        }
-
-        .resize-handle.right {
-            right: 0;
-            top: 0;
-            bottom: 0;
-            width: 6px;
-            cursor: ew-resize;
-        }
-
-        .resize-handle.bottom {
-            left: 0;
-            right: 0;
-            bottom: 0;
-            height: 6px;
-            cursor: ns-resize;
-        }
-
-        .drag-surface {
-            -webkit-app-region: no-drag;
-            user-select: none;
-        }
-    </style>
+    <title>甘岚翻译</title>
+    <link rel="stylesheet" href="{{ url_for('static', filename='css/panel.css') }}">
+    <script src="{{ url_for('static', filename='js/theme.js') }}"></script>
 </head>
-
 <body>
-    <div class="container drag-surface">
-        <div class="main-column">
-            <div class="text-container">
-                <div id="role-label" class="role-label">自我</div>
-                <!-- 翻译他人：与自我翻译相同的 original / translated 行样式 -->
-                <div id="others-feed" class="others-feed" aria-live="polite"></div>
-                <!-- 屏幕翻译：每段原文[语言] 下一行译文 -->
-                <div id="screen-feed" class="screen-feed" aria-live="polite"></div>
-                <div id="screen-status" class="screen-status"></div>
-                <!-- 识别文本 -->
+<main class="panel-card">
+    <header class="panel-bar">
+        <i class="live-dot" aria-hidden="true"></i><strong data-label="header.title">甘岚翻译</strong>
+        <span id="others-pill" class="mode-pill" data-label="panel.othersShort">他</span>
+        <span id="self-pill" class="mode-pill" data-label="panel.selfShort">自</span>
+        <div class="panel-tools">
+            <button type="button" id="btn-snip" data-tooltip="home.snip"><svg aria-hidden="true" viewBox="0 0 24 24"><rect x="3" y="6" width="18" height="14" rx="3"/><path d="m8 6 2-3h4l2 3"/><circle cx="12" cy="13" r="3"/></svg></button>
+            <button type="button" id="btn-compact" data-tooltip="panel.compact"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M4 6h16M4 18h16m-12-6h8"/></svg></button>
+            <button type="button" id="btn-lock" data-tooltip="panel.lock"><svg aria-hidden="true" viewBox="0 0 24 24"></svg></button>
+            <button type="button" id="btn-close" data-tooltip="panel.close"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="m6 6 12 12M18 6 6 18"/></svg></button>
+        </div>
+    </header>
+    <div id="panel-feedback" role="status" hidden></div>
+    <section id="others-section" class="subtitle-section">
+        <header><h2 data-label="panel.others">他人</h2><div class="quick-lang-bar" id="others-quick-lang-bar"></div></header>
+        <div id="others-feed" aria-live="polite"></div>
+    </section>
+    <section id="self-section" class="subtitle-section text-container">
+        <header><h2 data-label="panel.self">自我</h2>
+            <button id="self-confirm-mode" type="button" class="confirm-mode" hidden></button>
+            <button id="self-dictation" type="button" hidden></button>
+            <div class="quick-lang-bar" id="quick-lang-bar"></div>
+        </header>
+                    <div id="self-correction" class="correction-controls" hidden>
+                        <span id="correction-message" class="correction-message" role="status"></span>
+                        <button id="correction-undo" type="button" class="correction-undo" hidden></button>
+                    </div>
+                <div id="pending-draft" class="pending-draft" hidden>
+                    <div class="pending-heading">
+                        <strong id="pending-title"></strong>
+                        <span id="pending-message" role="status"></span>
+                        <div class="pending-actions">
+                            <button id="pending-confirm" type="button" class="correction-undo"></button>
+                            <button id="pending-clear" type="button" class="correction-undo"></button>
+                            <button id="pending-undo" type="button" class="correction-undo"></button>
+                        </div>
+                    </div>
+                    <div id="pending-original" class="original" tabindex="0"></div>
+                </div>
                 <div id="speech-text" class="text-line original"></div>
                 <!-- 翻译文本 -->
                 <div id="trans-text" class="text-line translated"></div>
                 <!-- 反向翻译文本 -->
                 <div id="reverse-trans-text" class="text-line reverse hidden"></div>
-            </div>
-            <!-- 快速切换目标语言 -->
-            <div class="quick-lang-bar" id="quick-lang-bar"></div>
-        </div>
-        <div class="controls">
-            <button id="screen-btn" class="btn btn-screen" onclick="requestScreenTranslation()" title="翻译屏幕"><svg width="18"
-                    height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"
-                    stroke-linecap="round" stroke-linejoin="round">
-                    <path d="M23 19a2 2 0 0 1-2 2H3a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h4l2-3h6l2 3h4a2 2 0 0 1 2 2z" />
-                    <circle cx="12" cy="13" r="4" />
-                </svg></button>
-            <button id="toggle-btn" class="btn btn-disabled" onclick="toggleService()" title="启动/停止"><svg width="20"
-                    height="20" viewBox="0 0 20 20" fill="white">
-                    <circle cx="10" cy="10" r="2" opacity="0.6" />
-                </svg></button>
-            <button id="lock-btn" class="btn btn-lock" onclick="toggleLock()" title="锁定位置"><svg width="18" height="18"
-                    viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"
-                    stroke-linejoin="round">
-                    <rect x="3" y="11" width="18" height="11" rx="2" ry="2" />
-                    <path d="M7 11V7a5 5 0 0 1 10 0v4" />
-                </svg></button>
-            <button id="close-btn" class="btn btn-close" onclick="closePanel()" title="关闭面板"><svg width="18" height="18"
-                    viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"
-                    stroke-linejoin="round">
-                    <line x1="18" y1="6" x2="6" y2="18" />
-                    <line x1="6" y1="6" x2="18" y2="18" />
-                </svg></button>
-        </div>
-    </div>
-
+        <p id="self-empty" class="empty" data-label="panel.selfWaiting">等待自我语音…</p>
+    </section>
+</main>
+    <script src="{{ url_for('static', filename='js/i18n.js') }}"></script>
     <script>
         let isRunning = false;
-        let pendingServiceAction = null;
-        let pendingServiceActionStartedAt = 0;
-        let lastShowReverseTranslation = null;
-        let currentTargetLanguage = '';
+        const targets = { self: '', others: '' };
         let currentSecondaryTargetLanguage = '';
-        let switchingLanguage = false;
+        const switchingLanguage = new Set();
         let switchingSecondaryLanguage = false;
         let locked = false;
         const QUICK_LANG_DEFAULTS = ['en', 'zh-CN', 'ja', 'ko'];
-        const QUICK_LANG_BAR_HEIGHT = 27;
-        const SERVICE_ACTION_TIMEOUT_MS = 30000;
-        const PANEL_ROLE = (function () {
-            try {
-                const role = new URLSearchParams(window.location.search).get('role');
-                return role === 'others' || role === 'screen' ? role : 'self';
-            } catch (e) {
-                return 'self';
-            }
-        })();
+        const roleParam = new URLSearchParams(location.search).get('role');
+        const PANEL_ROLE = ['others', 'self'].includes(roleParam) ? roleParam : 'unified';
         const PANEL_LOCK_STORAGE_KEY = 'panel_locked_' + PANEL_ROLE;
         document.body.classList.add('role-' + PANEL_ROLE);
-        // 界面语言由后端决定（跟系统语言，网页里手动选过就跟网页）
         const PANEL_UI_LANG = {{ ui_language|tojson }};
-        const PANEL_TEXT = {
-            'zh-CN': {
-                self: '自我', others: '他人', screen: '屏幕',
-                screenBtn: '翻译屏幕', toggle: '启动/停止', lock: '锁定位置', close: '关闭面板',
-                waitingOthers: '等待他人语音…', screenEmpty: '点右侧相机按钮翻译 VRChat 画面',
-                screenStopped: '屏幕模式未启动，点右侧 ▶ 启动', error: '出错了', busy: '处理中…',
-                hotkey: '热键 {k}', failed: '请求失败', colon: '：'
-            },
-            en: {
-                self: 'Me', others: 'Others', screen: 'Screen',
-                screenBtn: 'Translate screen', toggle: 'Start / stop', lock: 'Lock position', close: 'Close panel',
-                waitingOthers: 'Waiting for others to speak…', screenEmpty: 'Click the camera button on the right to translate the VRChat screen',
-                screenStopped: 'Screen mode is off. Click ▶ on the right to start', error: 'Something went wrong', busy: 'Working…',
-                hotkey: 'Hotkey {k}', failed: 'Request failed', colon: ': '
-            },
-            ja: {
-                self: '自分', others: '他人', screen: '画面',
-                screenBtn: '画面を翻訳', toggle: '開始 / 停止', lock: '位置を固定', close: 'パネルを閉じる',
-                waitingOthers: '他の人の発言を待っています…', screenEmpty: '右のカメラボタンで VRChat の画面を翻訳',
-                screenStopped: '画面モードが停止中です。右の ▶ で開始', error: 'エラーが発生しました', busy: '処理中…',
-                hotkey: 'ホットキー {k}', failed: 'リクエストに失敗しました', colon: '：'
-            },
-            ko: {
-                self: '나', others: '다른 사람', screen: '화면',
-                screenBtn: '화면 번역', toggle: '시작 / 정지', lock: '위치 고정', close: '패널 닫기',
-                waitingOthers: '다른 사람의 음성을 기다리는 중…', screenEmpty: '오른쪽 카메라 버튼으로 VRChat 화면을 번역',
-                screenStopped: '화면 모드가 꺼져 있습니다. 오른쪽 ▶ 로 시작', error: '오류가 발생했습니다', busy: '처리 중…',
-                hotkey: '단축키 {k}', failed: '요청 실패', colon: ': '
+        document.documentElement.lang = PANEL_UI_LANG;
+        const label = key => window.i18n.translateForLanguage(PANEL_UI_LANG, key);
+        document.querySelectorAll('[data-label]').forEach(node => { node.textContent = label(node.dataset.label); });
+        document.querySelectorAll('[data-tooltip]').forEach(button => {
+            button.title = label(button.dataset.tooltip);
+            button.setAttribute('aria-label', button.title);
+        });
+        async function refreshTheme() {
+            try {
+                const response = await fetch('/api/personalization');
+                if (response.ok) window.GanlanTheme.apply((await response.json()).settings.theme);
+            } catch { /* Use the system palette while the service is unavailable. */ }
+        }
+        void refreshTheme();
+        window.addEventListener('focus', refreshTheme);
+        setInterval(refreshTheme, 15000);
+        document.getElementById('btn-close').addEventListener('click', closePanel);
+        document.getElementById('btn-lock').addEventListener('click', toggleLock);
+        const compactButton = document.getElementById('btn-compact');
+        compactButton.setAttribute('aria-pressed', 'false');
+        compactButton.addEventListener('click', () => {
+            compactButton.setAttribute('aria-pressed', String(document.body.classList.toggle('compact')));
+        });
+        document.getElementById('btn-snip').addEventListener('click', async () => {
+            const feedback = document.getElementById('panel-feedback');
+            feedback.hidden = true;
+            try {
+                const response = await fetch('/api/desktop/snip', {method: 'POST'});
+                if (!response.ok || (await response.json()).success === false) throw new Error();
+            } catch {
+                feedback.textContent = label('home.snipUnavailable');
+                feedback.hidden = false;
             }
-        };
-        function pt(key, vars) {
-            const table = PANEL_TEXT[PANEL_UI_LANG] || PANEL_TEXT.en;
-            let text = table[key] || PANEL_TEXT.en[key] || key;
-            for (const [k, v] of Object.entries(vars || {})) text = text.replace('{' + k + '}', v);
-            return text;
-        }
-        const _roleLabelEl = document.getElementById('role-label');
-        if (_roleLabelEl) {
-            _roleLabelEl.textContent = pt(PANEL_ROLE);
-        }
-        [['screen-btn', 'screenBtn'], ['toggle-btn', 'toggle'], ['lock-btn', 'lock'], ['close-btn', 'close']]
-            .forEach(([id, key]) => { const el = document.getElementById(id); if (el) el.title = pt(key); });
+        });
         const TARGET_LANGUAGE_ENDPOINTS = {
             self: '/api/target-language',
             others: '/api/others-target-language',
-            screen: '/api/screen-target-language',
         };
         const TARGET_LANGUAGE_CONFIG_SECTIONS = {
             self: 'translation',
             others: 'others_translation',
-            screen: 'screen_translation',
         };
-        let screenRequestPending = false;
-        let screenRequestError = '';
+        let displayedCorrection = null;
+        let undoPending = false;
+        let undoError = null;
+        const correctionMessage = key => window.i18n.translateForLanguage(PANEL_UI_LANG, 'correction.' + key);
+        const undoButton = document.getElementById('correction-undo');
+        undoButton.textContent = correctionMessage('undo');
+        undoButton.addEventListener('click', async () => {
+            if (!displayedCorrection?.can_undo || undoPending) return;
+            const { utterance_id, revision } = displayedCorrection;
+            undoPending = true;
+            undoError = null;
+            undoButton.disabled = true;
+            try {
+                const res = await fetch('/api/self-correction/undo', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ utterance_id, revision }),
+                });
+                if (!res.ok) {
+                    const message = res.status === 409 ? 'stale' : res.status === 504 ? 'timeout' : 'undo_failed';
+                    undoError = { utterance_id, revision, message };
+                }
+            } catch (err) {
+                undoError = { utterance_id, revision, message: 'undo_failed' };
+            } finally {
+                undoPending = false;
+                await fetchState();
+            }
+        });
+
+        function renderSelfCorrection(originalElement, data) {
+            const state = data?.self_correction || null;
+            displayedCorrection = state;
+            if (undoError && (
+                undoError.utterance_id !== state?.utterance_id || undoError.revision !== state?.revision
+            )) undoError = null;
+            const controls = document.getElementById('self-correction');
+            controls.hidden = !state;
+            if (state) {
+                const message = correctionMessage(undoError?.message || state.message);
+                const label = document.getElementById('correction-message');
+                if (label.textContent !== message) label.textContent = message;
+                label.title = message;
+                controls.dataset.status = undoError ? 'failed' : state.status;
+                undoButton.hidden = !state.can_undo;
+                undoButton.disabled = undoPending;
+            }
+
+            renderCorrectionDiff(originalElement, data?.original || '', data?.ongoing ? null : state?.diff);
+        }
+
+        function renderCorrectionDiff(originalElement, original, diff) {
+            let tokens = Array.isArray(diff) ? diff : [];
+            if (tokens.filter(token => token.op !== 'delete').map(token => token.text).join('') !== original) {
+                tokens = [];
+            }
+            const signature = JSON.stringify([original, tokens]);
+            if (originalElement.dataset.diffSignature === signature) return;
+            originalElement.dataset.diffSignature = signature;
+            if (tokens.length) {
+                const nodes = tokens.map(token => {
+                    if (token.op === 'equal') return document.createTextNode(token.text);
+                    const node = document.createElement(token.op === 'delete' ? 'del' : 'ins');
+                    node.textContent = token.text;
+                    return node;
+                });
+                originalElement.replaceChildren(...nodes);
+            } else {
+                originalElement.textContent = original;
+            }
+            originalElement.scrollLeft = originalElement.scrollWidth;
+        }
+
+        const confirmText = key => window.i18n.translateForLanguage(PANEL_UI_LANG, 'confirm.' + key);
+        const confirmModeButton = document.getElementById('self-confirm-mode');
+        const dictationButton = document.getElementById('self-dictation');
+        const dictationText = key => window.i18n.translateForLanguage(PANEL_UI_LANG, 'dictation.' + key);
+        const pendingDraft = document.getElementById('pending-draft');
+        const pendingButtons = Object.fromEntries(
+            ['confirm', 'clear', 'undo'].map(action => [action, document.getElementById('pending-' + action)]),
+        );
+        let confirmPayload = null;
+        let confirmBusy = false;
+        let confirmError = '';
+        let confirmVersion = '';
+        let dictationBusy = false;
+        let dictationError = '';
+        if (PANEL_ROLE !== 'others') {
+            document.getElementById('pending-title').textContent = confirmText('pending');
+            confirmModeButton.addEventListener('click', () => postPendingAction('mode'));
+            dictationButton.addEventListener('click', postDictationToggle);
+            for (const [action, button] of Object.entries(pendingButtons)) {
+                button.textContent = confirmText(action === 'confirm' ? 'send' : action);
+                button.addEventListener('click', () => postPendingAction(action));
+            }
+        }
+
+        function renderPendingDraft(data) {
+            confirmPayload = data;
+            const own = data.self || {};
+            const version = [own.pending_id, own.pending_revision, data.self_confirm_mode].join(':');
+            if (version !== confirmVersion) {
+                confirmVersion = version;
+                confirmError = '';
+            }
+            const enabled = data.self_confirm_mode === true;
+            const supported = data.self_confirm_supported !== false;
+            const listening = own.dictation_status === 'listening';
+            const thinking = own.dictation_status === 'thinking';
+            const dictating = listening || thinking;
+            dictationButton.hidden = !supported;
+            dictationButton.textContent = dictationText(listening ? 'stop' : thinking ? 'thinking' : 'start');
+            dictationButton.title = dictationError || (!isRunning ? dictationText('selfNotRunning') : '');
+            dictationButton.setAttribute('aria-pressed', String(listening));
+            dictationButton.disabled = !isRunning || dictationBusy || thinking || own.confirm_status === 'sending';
+            confirmModeButton.hidden = typeof data.self_confirm_mode !== 'boolean';
+            confirmModeButton.textContent = confirmText(supported ? (enabled ? 'on' : 'off') : 'unsupported');
+            confirmModeButton.title = confirmModeButton.textContent;
+            confirmModeButton.setAttribute('aria-pressed', String(enabled));
+            confirmModeButton.disabled = dictating || confirmBusy || (!supported && !enabled);
+            const visible = dictating || ((enabled || !!own.pending_manual) && !!(own.pending || own.pending_id));
+            pendingDraft.hidden = !visible;
+            pendingDraft.parentElement.classList.toggle('showing-pending', visible);
+            if (!visible) {
+                if (confirmError) confirmModeButton.title = confirmText(confirmError);
+                return false;
+            }
+            const fix = own.pending_correction || {};
+            const status = {
+                sending: 'sending', primary_failed: 'failed', secondary_failed: 'failed',
+                translation_failed: 'failed', reverse_failed: 'failed', send_failed: 'sendFailed',
+            }[own.confirm_status];
+            const message = document.getElementById('pending-message');
+            document.getElementById('pending-title').textContent = dictating
+                ? dictationText(listening ? 'listening' : 'thinking') : confirmText('pending');
+            message.textContent = dictating ? '' : confirmError ? confirmText(confirmError) :
+                status ? confirmText(status) : fix.message ? correctionMessage(fix.message) : '';
+            renderCorrectionDiff(document.getElementById('pending-original'),
+                dictating ? own.dictation_preview || '' : own.pending, dictating ? [] : fix.diff);
+            const editable = !dictating && !confirmBusy && (supported || !!own.pending_manual) && !!own.pending_id;
+            pendingButtons.confirm.disabled = !editable || !own.pending || own.confirm_status === 'sending'
+                || ['waiting', 'processing'].includes(fix.status);
+            pendingButtons.clear.disabled = !editable;
+            pendingButtons.undo.disabled = !editable || !fix.can_undo;
+            pendingButtons.undo.hidden = !fix.can_undo;
+            return true;
+        }
+
+        async function postDictationToggle() {
+            if (dictationBusy || !confirmPayload) return;
+            dictationBusy = true;
+            dictationError = '';
+            renderPendingDraft(confirmPayload);
+            try {
+                const response = await fetch('/api/self-dictation/toggle', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: '{}',
+                });
+                const result = await response.json();
+                if (response.ok) {
+                    confirmPayload.self = { ...confirmPayload.self, ...result.self };
+                } else {
+                    dictationError = result.message === 'i18n:dictation.selfNotRunning'
+                        ? dictationText('selfNotRunning') : confirmText('error');
+                }
+            } catch (error) {
+                dictationError = confirmText('error');
+            } finally {
+                dictationBusy = false;
+                renderPendingDraft(confirmPayload);
+                await fetchState();
+            }
+        }
+
+        async function postPendingAction(action) {
+            if (confirmBusy || !confirmPayload) return;
+            const own = confirmPayload.self || {};
+            const body = action === 'mode' ? { enabled: !confirmPayload.self_confirm_mode } :
+                { pending_id: own.pending_id, revision: own.pending_revision };
+            const path = action === 'undo' ? '/api/self-correction/undo' : '/api/self-confirm/' + action;
+            if (action === 'undo') body.target = 'pending';
+            confirmBusy = true;
+            confirmError = '';
+            renderPendingDraft(confirmPayload);
+            try {
+                const response = await fetch(path, {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify(body),
+                });
+                if (!response.ok) {
+                    const error = await response.json();
+                    confirmError = error.message === 'unsupported' ? 'unsupported' :
+                        response.status === 409 ? 'stale' : 'error';
+                } else if (action === 'mode') {
+                    confirmPayload.self_confirm_mode = body.enabled;
+                    try {
+                        const key = 'vrchat_translator_config';
+                        const stored = JSON.parse(localStorage.getItem(key) || 'null');
+                        if (stored?.translation) {
+                            stored.translation.self_confirm_before_send = body.enabled;
+                            localStorage.setItem(key, JSON.stringify(stored));
+                        }
+                    } catch (error) { /* status polling also synchronizes the setting */ }
+                }
+            } catch (error) {
+                confirmError = 'error';
+            } finally {
+                confirmBusy = false;
+                await fetchState();
+                renderPendingDraft(confirmPayload);
+            }
+        }
 
         function hasPanelApi() {
             return !!(window.pywebview && window.pywebview.api);
@@ -546,32 +339,10 @@
             return false;
         }
 
-        function renderToggleButton(state) {
-            const btn = document.getElementById('toggle-btn');
-            if (!btn) return;
-
-            if (state === 'starting' || state === 'stopping') {
-                btn.disabled = true;
-                btn.className = 'btn btn-disabled';
-                btn.innerHTML = '<svg width="20" height="20" viewBox="0 0 20 20" fill="white"><circle cx="10" cy="10" r="2" opacity="0.6"/></svg>';
-                return;
-            }
-
-            btn.disabled = false;
-            if (state === 'running') {
-                btn.innerHTML = '<svg width="20" height="20" viewBox="0 0 20 20" fill="white"><rect x="3" y="3" width="14" height="14" rx="2"/></svg>';
-                btn.className = 'btn btn-danger';
-                return;
-            }
-
-            btn.innerHTML = '<svg width="22" height="22" viewBox="0 0 20 20" fill="white"><polygon points="5,2 18,10 5,18"/></svg>';
-            btn.className = 'btn btn-success';
-        }
-
         function renderLockButton() {
-            const btn = document.getElementById('lock-btn');
+            const btn = document.getElementById('btn-lock');
             if (!btn) return;
-            btn.classList.toggle('locked', locked);
+            btn.setAttribute('aria-pressed', String(locked));
             if (locked) {
                 btn.innerHTML = '<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="11" width="18" height="11" rx="2" ry="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></svg>';
             } else {
@@ -590,62 +361,6 @@
                 } catch (e) {}
             }
             renderLockButton();
-        }
-
-        function clearPendingServiceAction() {
-            pendingServiceAction = null;
-            pendingServiceActionStartedAt = 0;
-        }
-
-        function setPendingServiceAction(action) {
-            pendingServiceAction = action;
-            pendingServiceActionStartedAt = Date.now();
-            renderToggleButton(action);
-        }
-
-        function getEffectiveToggleState(lifecycle) {
-            const actualLifecycle = lifecycle || (isRunning ? 'running' : 'stopped');
-
-            if (
-                pendingServiceAction &&
-                Date.now() - pendingServiceActionStartedAt > SERVICE_ACTION_TIMEOUT_MS
-            ) {
-                clearPendingServiceAction();
-            }
-
-            if (pendingServiceAction === 'starting') {
-                if (actualLifecycle === 'running') {
-                    clearPendingServiceAction();
-                    return 'running';
-                }
-                if (actualLifecycle === 'stopping') {
-                    clearPendingServiceAction();
-                    return 'stopping';
-                }
-                return 'starting';
-            }
-
-            if (pendingServiceAction === 'stopping') {
-                if (actualLifecycle === 'stopped') {
-                    clearPendingServiceAction();
-                    return 'stopped';
-                }
-                if (actualLifecycle === 'running') {
-                    clearPendingServiceAction();
-                    return 'running';
-                }
-                return 'stopping';
-            }
-
-            if (actualLifecycle === 'starting' || actualLifecycle === 'stopping') {
-                return actualLifecycle;
-            }
-
-            return actualLifecycle === 'running' ? 'running' : 'stopped';
-        }
-
-        function getLangDisplayName(code) {
-            return code;
         }
 
         function normalizeQuickLanguages(languages) {
@@ -688,68 +403,31 @@
 
         const INITIAL_QUICK_LANG_SETTINGS = getInitialQuickLangSettings();
 
-        function getQuickLanguages() {
-            return INITIAL_QUICK_LANG_SETTINGS.languages;
-        }
-
         function renderQuickLangButtons() {
-            const bar = document.getElementById('quick-lang-bar');
-            if (!bar) return;
-            if (!INITIAL_QUICK_LANG_SETTINGS.enabled) {
-                bar.style.display = 'none';
-                bar.innerHTML = '';
-                return;
+            for (const role of ['others', 'self']) {
+                const bar = document.getElementById(role === 'self' ? 'quick-lang-bar' : 'others-quick-lang-bar');
+                bar.hidden = !INITIAL_QUICK_LANG_SETTINGS.enabled;
+                for (const lang of INITIAL_QUICK_LANG_SETTINGS.languages) {
+                    const button = document.createElement('button');
+                    button.type = 'button';
+                    button.className = 'quick-lang-btn';
+                    button.textContent = lang;
+                    button.dataset.lang = lang;
+                    button.dataset.role = role;
+                    button.addEventListener('click', () => switchTargetLanguage(role, lang));
+                    if (role === 'self') button.addEventListener('contextmenu', event => {
+                        event.preventDefault();
+                        void switchSecondaryTargetLanguage(lang);
+                    });
+                    bar.appendChild(button);
+                }
             }
-            bar.style.display = '';
-            const langs = getQuickLanguages();
-            bar.innerHTML = '';
-            langs.forEach((lang) => {
-                const btn = document.createElement('button');
-                btn.className = 'quick-lang-btn';
-                btn.textContent = getLangDisplayName(lang);
-                btn.dataset.lang = lang;
-                if (lang.toLowerCase() === (currentTargetLanguage || '').toLowerCase()) {
-                    btn.classList.add('active');
-                }
-                btn.addEventListener('click', () => switchTargetLanguage(lang));
-                btn.addEventListener('contextmenu', (e) => {
-                    e.preventDefault();
-                    if (PANEL_ROLE === 'screen') return;
-                    switchSecondaryTargetLanguage(lang);
-                });
-                bar.appendChild(btn);
-            });
         }
-
         function updateQuickLangActiveState() {
-            const buttons = document.querySelectorAll('.quick-lang-btn');
-            buttons.forEach((btn) => {
-                const lang = btn.dataset.lang.toLowerCase();
-                const isActive = lang === (currentTargetLanguage || '').toLowerCase();
-                const isSecondary = lang === (currentSecondaryTargetLanguage || '').toLowerCase();
-
-                btn.classList.toggle('active', isActive);
-
-                // Show secondary indicator
-                let indicator = btn.querySelector('.secondary-indicator');
-                if (isSecondary) {
-                    if (!indicator) {
-                        indicator = document.createElement('span');
-                        indicator.className = 'secondary-indicator';
-                        indicator.textContent = '2nd';
-                        indicator.style.position = 'absolute';
-                        indicator.style.right = '2px';
-                        indicator.style.bottom = '1px';
-                        indicator.style.fontSize = '8px';
-                        indicator.style.lineHeight = '1';
-                        indicator.style.color = 'var(--text-muted)';
-                        indicator.style.pointerEvents = 'none';
-                        btn.style.position = 'relative';
-                        btn.appendChild(indicator);
-                    }
-                } else if (indicator) {
-                    indicator.remove();
-                }
+            document.querySelectorAll('.quick-lang-btn').forEach(button => {
+                const {role, lang} = button.dataset;
+                button.setAttribute('aria-pressed', String(lang.toLowerCase() === targets[role].toLowerCase()));
+                button.classList.toggle('secondary', role === 'self' && lang.toLowerCase() === currentSecondaryTargetLanguage.toLowerCase());
             });
         }
 
@@ -768,17 +446,6 @@
                     localStorage.setItem('secondary_target_language', data.secondary_target_language);
                     updateQuickLangActiveState();
 
-                    // Visual feedback: briefly highlight the button
-                    const btn = document.querySelector(`.quick-lang-btn[data-lang="${lang}"]`);
-                    if (btn) {
-                        const originalTransition = btn.style.transition;
-                        btn.style.transition = 'none';
-                        btn.style.backgroundColor = 'rgba(78, 140, 255, 0.4)';
-                        setTimeout(() => {
-                            btn.style.transition = originalTransition;
-                            btn.style.backgroundColor = '';
-                        }, 200);
-                    }
                 }
             } catch (e) {
                 console.error('Failed to switch secondary target language:', e);
@@ -787,10 +454,10 @@
             }
         }
 
-        async function switchTargetLanguage(lang) {
-            if (switchingLanguage) return;
-            switchingLanguage = true;
-            const endpoint = TARGET_LANGUAGE_ENDPOINTS[PANEL_ROLE];
+        async function switchTargetLanguage(role, lang) {
+            if (switchingLanguage.has(role)) return;
+            switchingLanguage.add(role);
+            const endpoint = TARGET_LANGUAGE_ENDPOINTS[role];
             try {
                 const res = await fetch(endpoint, {
                     method: 'POST',
@@ -799,14 +466,14 @@
                 });
                 const data = await res.json();
                 if (data.success) {
-                    currentTargetLanguage = data.target_language;
+                    targets[role] = data.target_language;
                     updateQuickLangActiveState();
                     try {
                         const cfgKey = 'vrchat_translator_config';
                         const raw = localStorage.getItem(cfgKey);
                         if (raw) {
                             const cfg = JSON.parse(raw);
-                            const section = TARGET_LANGUAGE_CONFIG_SECTIONS[PANEL_ROLE];
+                            const section = TARGET_LANGUAGE_CONFIG_SECTIONS[role];
                             if (!cfg[section]) cfg[section] = {};
                             cfg[section].target_language = data.target_language;
                             localStorage.setItem(cfgKey, JSON.stringify(cfg));
@@ -818,7 +485,7 @@
             } catch (e) {
                 console.error('Failed to switch target language:', e);
             } finally {
-                switchingLanguage = false;
+                switchingLanguage.delete(role);
             }
         }
 
@@ -829,7 +496,7 @@
             if (!(hasPanelApi() && window.pywebview.api.move_window)) {
                 return;
             }
-            const surface = document.body;
+            const surface = document.querySelector('.panel-bar');
             let dragging = false;
             let startScreenX = 0;
             let startScreenY = 0;
@@ -848,7 +515,7 @@
                 event.preventDefault();
             });
 
-            surface.addEventListener('mousemove', (event) => {
+            document.addEventListener('mousemove', (event) => {
                 if (!dragging || locked) return;
                 const dx = event.screenX - startScreenX;
                 const dy = event.screenY - startScreenY;
@@ -882,18 +549,7 @@
             let startHeight = 0;
             let startWinX = 0;
             let startWinY = 0;
-            const minWidth = 400;
-
-            function isQuickLangBarVisible() {
-                const quickLangBar = document.getElementById('quick-lang-bar');
-                return !!quickLangBar && getComputedStyle(quickLangBar).display !== 'none';
-            }
-
-            function getMinHeight() {
-                const textContainer = document.querySelector('.text-container');
-                const baseHeight = textContainer && textContainer.classList.contains('with-reverse') ? 120 : 100;
-                return isQuickLangBarVisible() ? baseHeight : Math.max(60, baseHeight - QUICK_LANG_BAR_HEIGHT);
-            }
+            const minWidth = 300;
 
             function stopResize() {
                 if (!resizing) {
@@ -917,7 +573,7 @@
                 let newHeight = startHeight;
                 let newX = startWinX;
                 let newY = startWinY;
-                const minHeight = getMinHeight();
+                const minHeight = PANEL_ROLE === 'unified' ? 214 : 128;
 
                 if (resizeDir === 'left') {
                     const rightEdge = startWinX + startWidth;
@@ -926,9 +582,11 @@
                     if (newWidth === minWidth) {
                         newX = rightEdge - minWidth;
                     }
-                } else if (resizeDir === 'right') {
+                }
+                if (resizeDir === 'right' || resizeDir === 'bottom-right') {
                     newWidth = Math.max(minWidth, startWidth + (event.clientX - startX));
-                } else if (resizeDir === 'bottom') {
+                }
+                if (resizeDir === 'bottom' || resizeDir === 'bottom-right') {
                     newHeight = Math.max(minHeight, startHeight + (event.clientY - startY));
                 }
 
@@ -943,6 +601,7 @@
             }
 
             function startResize(direction, event) {
+                if (locked) return;
                 event.preventDefault();
                 event.stopPropagation();
                 resizing = true;
@@ -959,7 +618,7 @@
                 document.addEventListener('mouseup', stopResize);
             }
 
-            ['left', 'right', 'bottom'].forEach((direction) => {
+            ['left', 'right', 'bottom', 'bottom-right'].forEach((direction) => {
                 const handle = document.createElement('div');
                 handle.className = `resize-handle ${direction}`;
                 handle.addEventListener('mousedown', (event) => startResize(direction, event));
@@ -968,6 +627,15 @@
         }
 
         async function closePanel() {
+            if (PANEL_ROLE === 'unified') {
+                try {
+                    const response = await fetch('/api/close-panel', {
+                        method: 'POST', headers: {'Content-Type': 'application/json'},
+                        body: JSON.stringify({role: 'unified'}),
+                    });
+                    if (response.ok && (await response.json()).success) return;
+                } catch { /* Older hosts only expose the native close method. */ }
+            }
             if (hasPanelApi() && window.pywebview.api.close_window) {
                 try {
                     await window.pywebview.api.close_window();
@@ -986,7 +654,6 @@
             if (!showReverseTranslation && elReverse.textContent !== '') {
                 elReverse.textContent = '';
             }
-            lastShowReverseTranslation = showReverseTranslation;
         }
 
         async function fetchState() {
@@ -996,40 +663,28 @@
                 const subRes = await fetch('/api/subtitles');
                 const subData = await subRes.json();
 
-                // 每个悬浮窗只管自己的模式（self / others / screen）
-                const rawMode = String((statusData.modes || {})[PANEL_ROLE] || 'stopped');
-                const lifecycle = ['running', 'starting', 'stopping'].includes(rawMode) ? rawMode : 'stopped';
-                isRunning = lifecycle === 'running';
-                renderToggleButton(getEffectiveToggleState(lifecycle));
+                isRunning = statusData.modes?.self === 'running';
+                for (const role of ['self', 'others']) {
+                    const pill = document.getElementById(role + '-pill');
+                    const state = statusData.modes?.[role] || 'stopped';
+                    pill.dataset.active = String(state === 'running');
+                    const kind = state.split(':')[0];
+                    pill.title = label('panel.' + role) + ' · ' + label('mode.state.' + kind);
+                }
+                document.getElementById('btn-snip').disabled = statusData.toggles?.screenshot === false;
                 await applyReverseTranslationMode(!!subData.show_reverse_translation);
-
-                let liveTarget = subData.target_language;
-                if (PANEL_ROLE === 'others') {
-                    liveTarget = subData.others_target_language || subData.target_language;
-                } else if (PANEL_ROLE === 'screen') {
-                    liveTarget = (subData.screen || {}).target_language || liveTarget;
-                }
-                if (liveTarget && liveTarget !== currentTargetLanguage) {
-                    currentTargetLanguage = liveTarget;
-                    updateQuickLangActiveState();
-                }
-
-                if (subData.secondary_target_language && subData.secondary_target_language !== currentSecondaryTargetLanguage) {
-                    currentSecondaryTargetLanguage = subData.secondary_target_language;
-                    updateQuickLangActiveState();
-                }
+                targets.self = subData.target_language || '';
+                targets.others = subData.others_target_language || targets.self;
+                currentSecondaryTargetLanguage = subData.secondary_target_language || '';
+                updateQuickLangActiveState();
 
                 const elOrig = document.getElementById('speech-text');
                 const elTrans = document.getElementById('trans-text');
                 const elReverse = document.getElementById('reverse-trans-text');
                 const elOthers = document.getElementById('others-feed');
 
-                if (PANEL_ROLE === 'screen') {
-                    renderScreenState(subData.screen || {});
-                    return;
-                }
 
-                if (PANEL_ROLE === 'others') {
+                if (PANEL_ROLE !== 'self') {
                     const others = subData.others || {};
                     const othersLines = Array.isArray(others.lines) ? others.lines : [];
                     if (elOthers) {
@@ -1038,7 +693,7 @@
                                 const ongoingClass = others.ongoing ? ' ongoing' : '';
                                 return (
                                     `<div class="others-utterance">` +
-                                    `<div class="text-line original${ongoingClass}"></div>` +
+                                    `<span class="speaker"></span><div class="text-line original${ongoingClass}"></div>` +
                                     `<div class="text-line translated${ongoingClass}"></div>` +
                                     `</div>`
                                 );
@@ -1056,7 +711,8 @@
                                     const o = block.querySelector('.original');
                                     const t = block.querySelector('.translated');
                                     if (o) {
-                                        o.textContent = `${item.speaker || '?'}${pt('colon')}${item.original || ''}[${item.lang || 'und'}]`;
+                                        block.querySelector('.speaker').textContent = item.speaker || '·';
+                                        o.textContent = item.original || '';
                                         o.scrollLeft = o.scrollWidth;
                                     }
                                     if (t) {
@@ -1076,27 +732,19 @@
                             if (elOthers.dataset.sig !== emptySig) {
                                 elOthers.dataset.sig = emptySig;
                                 elOthers.innerHTML = '<div class="text-line original"></div>';
-                                elOthers.firstChild.textContent = pt('waitingOthers');
+                                elOthers.firstChild.textContent = label('panel.othersWaiting');
                             }
                             elOthers.classList.add('visible');
                         }
                     }
-                    return;
+                    if (PANEL_ROLE === 'others') return;
                 }
 
-                if (elOthers) {
-                    elOthers.innerHTML = '';
-                    elOthers.dataset.sig = '';
-                    elOthers.classList.remove('visible');
-                }
-
-                if (isRunning) {
-                    // If text changes, we want to update and keep it scrolled to right 
-                    // (so if it overflows, the rightmost latest text is visible)
-                    if (elOrig.textContent !== subData.original) {
-                        elOrig.textContent = subData.original || '';
-                        elOrig.scrollLeft = elOrig.scrollWidth;
-                    }
+                const pendingVisible = renderPendingDraft(subData);
+                const showSelfResult = isRunning || subData.self?.confirm_status === 'sent';
+                renderSelfCorrection(elOrig, showSelfResult && !pendingVisible ? subData : null);
+                document.getElementById('self-empty').hidden = pendingVisible || Boolean(showSelfResult && (subData.original || subData.translated));
+                if (showSelfResult) {
                     if (elTrans.textContent !== subData.translated) {
                         elTrans.textContent = subData.translated || '';
                         elTrans.scrollLeft = elTrans.scrollWidth;
@@ -1116,8 +764,7 @@
                         elReverse.classList.remove('ongoing');
                     }
                 } else {
-                    if (elOrig.textContent !== '' || elTrans.textContent !== '' || elReverse.textContent !== '') {
-                        elOrig.textContent = '';
+                    if (elTrans.textContent !== '' || elReverse.textContent !== '') {
                         elTrans.textContent = '';
                         elReverse.textContent = '';
                     }
@@ -1130,123 +777,16 @@
             }
         }
 
-        function renderScreenState(screen) {
-            const feed = document.getElementById('screen-feed');
-            const statusEl = document.getElementById('screen-status');
-            const btn = document.getElementById('screen-btn');
-            const items = Array.isArray(screen.items) ? screen.items : [];
-            const busy = !!screen.busy || screenRequestPending;
-
-            if (btn) btn.classList.toggle('busy', busy);
-
-            if (feed) {
-                const signature = items.length
-                    ? items.map((i) => `${i.original}|${i.lang}|${i.translated}`).join('\n')
-                    : 'empty';
-                if (feed.dataset.sig !== signature) {
-                    feed.dataset.sig = signature;
-                    feed.innerHTML = '';
-                    if (!items.length) {
-                        const empty = document.createElement('div');
-                        empty.className = 'text-line original';
-                        empty.textContent = pt('screenEmpty');
-                        feed.appendChild(empty);
-                    }
-                    items.forEach((item) => {
-                        const block = document.createElement('div');
-                        block.className = 'screen-item';
-                        const o = document.createElement('div');
-                        o.className = 'text-line original';
-                        o.textContent = `${item.original || ''} [${item.lang || 'und'}]`;
-                        const t = document.createElement('div');
-                        t.className = 'text-line translated' + (item.translated ? '' : ' ongoing');
-                        t.textContent = item.translated || '…';
-                        block.appendChild(o);
-                        block.appendChild(t);
-                        feed.appendChild(block);
-                    });
-                    feed.scrollTop = 0;
-                }
-            }
-
-            if (statusEl) {
-                let text = '';
-                let isError = false;
-                if (!isRunning) {
-                    text = pt('screenStopped');
-                } else if (screenRequestError) {
-                    text = screenRequestError;
-                    isError = true;
-                } else if (screen.status === 'error') {
-                    text = screen.message || pt('error');
-                    isError = true;
-                } else if (busy) {
-                    text = screen.message || pt('busy');
-                } else {
-                    text = screen.hotkey ? pt('hotkey', { k: screen.hotkey }) : (screen.message || '');
-                }
-                statusEl.textContent = text;
-                statusEl.classList.toggle('error', isError);
-            }
-        }
-
-        async function requestScreenTranslation() {
-            if (screenRequestPending) return;
-            screenRequestPending = true;
-            screenRequestError = '';
-            try {
-                const res = await fetch('/api/screen-translate', { method: 'POST' });
-                const data = await res.json().catch(() => ({}));
-                if (!res.ok || data.success === false) {
-                    screenRequestError = data.message || pt('failed');
-                    setTimeout(() => { screenRequestError = ''; }, 4000);
-                }
-            } catch (e) {
-                screenRequestError = pt('failed');
-                setTimeout(() => { screenRequestError = ''; }, 4000);
-            } finally {
-                screenRequestPending = false;
-            }
-            void fetchState();
-        }
-
-        async function toggleService() {
-            if (pendingServiceAction) {
-                return;
-            }
-
-            const wasRunning = isRunning;
-            setPendingServiceAction(wasRunning ? 'stopping' : 'starting');
-
-            try {
-                // API Keys 已由大面板在打开悬浮窗时同步到后端
-                const response = await fetch(wasRunning ? '/api/modes/stop' : '/api/modes/start', {
-                    method: 'POST',
-                    headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify({ modes: [PANEL_ROLE], api_keys: {} })
-                });
-
-                const payload = await response.json().catch(() => ({}));
-                if (!response.ok || payload.success === false) {
-                    clearPendingServiceAction();
-                    renderToggleButton(wasRunning ? 'running' : 'stopped');
-                }
-            } catch (err) {
-                console.error('Failed to toggle service:', err);
-                clearPendingServiceAction();
-                renderToggleButton(wasRunning ? 'running' : 'stopped');
-            }
-
-            void fetchState();
-        }
 
         // 初始化
         locked = getLockInitialState();
         renderLockButton();
         renderQuickLangButtons();
-        renderToggleButton('stopped');
-        setInterval(fetchState, 300);
-        fetchState();
+        async function poll() {
+            await fetchState();
+            setTimeout(poll, 300);
+        }
+        void poll();
 
         // pywebview bridge 在页面加载完成后才注入，拖动/缩放/锁定的初始化
         // 必须等 window.pywebviewready 事件触发后再执行。
@@ -1256,6 +796,8 @@
                     window.pywebview.api.set_locked(locked);
                 } catch (e) {}
             }
+            if (document.body.dataset.nativeReady) return;
+            document.body.dataset.nativeReady = 'true';
             initDragSurface();
             initResizeHandles();
         }

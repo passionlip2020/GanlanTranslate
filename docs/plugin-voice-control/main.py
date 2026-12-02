@@ -1,4 +1,4 @@
-"""语音控制：用说的话控制甘岚翻译（启停模式、翻译画面、改译文语言、VR 手腕卡片）。
+"""语音控制：用说的话控制甘岚翻译（启停模式、改译文语言、VR 手腕卡片）。
 
 - 指定口令：说的整句话和口令表里某一句一样（不管标点、空格，同音字也算）才执行，不用大模型。
 - 自然语言：先说唤醒词，后面的话交给「API 配置」里翻译用的大模型理解意思。口令表里的口令不说唤醒词也能用
@@ -11,20 +11,19 @@ from __future__ import annotations
 
 import queue
 import threading
-import time
 
 from . import commands
 from . import intent
 
-MODE_NAMES = {'self': '自我翻译', 'others': '翻译他人', 'screen': '翻译画面'}
-TARGET_NAMES = {'main': '主语言', 'secondary': '第二语言', 'others': '他人译文语言', 'screen': '画面译文语言'}
+MODE_NAMES = {'self': '自我翻译', 'others': '翻译他人'}
+TARGET_NAMES = {'main': '主语言', 'secondary': '第二语言', 'others': '他人译文语言', 'spatial': '空间截图译文语言'}
 SIDE_NAMES = {'left': '左手', 'right': '右手', 'both': '双手'}
-CONTENT_NAMES = {'others': '他人', 'self': '自我', 'screen': '画面', 'off': '不显示'}
+CONTENT_NAMES = {'others': '他人', 'self': '自我', 'off': '不显示'}
 LANGUAGE_PATHS = {
     'main': ('/api/target-language', 'target_language'),
     'secondary': ('/api/secondary-target-language', 'secondary_target_language'),
     'others': ('/api/others-target-language', 'target_language'),
-    'screen': ('/api/screen-target-language', 'target_language'),
+    'spatial': ('/api/spatial-target-language', 'target_language'),
 }
 
 ctx = None
@@ -169,7 +168,7 @@ def _state_for_llm() -> dict:
         'main_language': status.get('target_language') or '',
         'secondary_language': status.get('secondary_target_language') or '',
         'others_language': status.get('others_target_language') or '',
-        'screen_language': status.get('screen_target_language') or '',
+        'spatial_language': (status.get('spatial') or {}).get('target_language') or '',
         'display_mode': status.get('display_mode') or '',
     }
 
@@ -190,15 +189,6 @@ def _execute(command: dict) -> None:
         _result(f'启动{_names(command["modes"])}', ctx.call_api('POST', '/api/modes/start', {'modes': command['modes']}))
     elif action == 'stop':
         _result(f'关闭{_names(command["modes"])}', ctx.call_api('POST', '/api/modes/stop', {'modes': command['modes']}))
-    elif action == 'screen_translate':
-        language = command.get('language') or ''
-        if language:
-            path, field = LANGUAGE_PATHS['screen']
-            response = ctx.call_api('POST', path, {field: language})
-            if not (response.get('success') and response.get('http_status', 200) < 400):
-                _result(f'画面译文语言改成 {language}', response)
-                return
-        _screen_translate(language)
     elif action == 'language':
         target, language = command['target'], command.get('language') or ''
         path, field = LANGUAGE_PATHS[target]
@@ -210,49 +200,3 @@ def _execute(command: dict) -> None:
         _result(f'{SIDE_NAMES[side]}手腕卡片显示{CONTENT_NAMES[content]}', response)
         if response.get('success') and not response.get('overlay_connected'):
             ctx.log('VR 附属程序现在没连上，这次设置不会生效（要在 VR 显示方式下、附属程序开着）')
-
-
-def _mode_status(mode: str) -> str:
-    try:
-        return str((ctx.call_api('GET', '/api/status').get('modes') or {}).get(mode) or '')
-    except Exception:
-        return ''
-
-
-def _screen_state() -> dict:
-    try:
-        return ctx.call_api('GET', '/api/subtitles').get('screen') or {}
-    except Exception:
-        return {}
-
-
-def _screen_translate(language: str = '') -> None:
-    """翻译一次画面。屏幕模式没开就先开，等它跑起来再截；截完把结果（或失败原因）写进日志。"""
-    if _mode_status('screen') != 'running':
-        ctx.log('屏幕模式没开，先启动它')
-        response = ctx.call_api('POST', '/api/modes/start', {'modes': ['screen']})
-        if not response.get('success'):
-            _result('启动翻译画面', response)
-            return
-        deadline = time.time() + 20
-        while time.time() < deadline and _mode_status('screen') != 'running':
-            time.sleep(0.5)
-    before = _screen_state().get('updated_at') or 0
-    label = f'把画面翻译成 {language}' if language else '翻译一次画面'
-    response = ctx.call_api('POST', '/api/screen-translate')
-    if not (response.get('success') and response.get('http_status', 200) < 400):
-        _result(label, response)
-        return
-    deadline = time.time() + 60
-    while time.time() < deadline:
-        time.sleep(0.5)
-        state = _screen_state()
-        if state.get('busy') or (state.get('updated_at') or 0) == before:
-            continue
-        if state.get('status') == 'error':
-            ctx.log(f'{label}：没成功（{state.get("message") or "未知原因"}）')
-        else:
-            count = len(state.get('items') or [])
-            ctx.log(f'{label}：好了，' + (f'{count} 段' if count else (state.get('message') or '画面里没有文字')))
-        return
-    ctx.log(f'{label}：已经开始，等了一分钟还没出结果')

@@ -1,6 +1,7 @@
 import sys
 import os
 import ctypes
+from contextlib import nullcontext
 import codecs
 import struct
 import time
@@ -10,7 +11,7 @@ import gguf
 from gguf.constants import GGML_QUANT_SIZES, GGMLQuantizationType
 from typing import List, Union, Set, Optional
 from pathlib import Path
-from os.path import relpath
+from threading import Lock
 from . import logger
 
 # =========================================================================
@@ -19,6 +20,8 @@ from . import logger
 # QUIET_LOGS = True 时，不打印任何日志。但现在我们路由到 logger。
 QUIET_LOGS = True
 _log_callback_ref = None
+_library_lock = Lock()
+_library_ready = False
 
 # =========================================================================
 # Type Definitions
@@ -184,6 +187,14 @@ def _resolve_llama_lib_dir() -> str:
 
 
 def init_llama_lib():
+    global _library_ready
+    with _library_lock:
+        if not _library_ready:
+            _init_llama_lib()
+            _library_ready = True
+
+
+def _init_llama_lib():
     """初始化 llama.cpp 库，支持跨平台加载"""
     global llama, ggml, ggml_base
     global llama_log_set, llama_backend_init, llama_backend_free
@@ -200,10 +211,7 @@ def init_llama_lib():
     global llama_sampler_init_logit_bias
     global _log_callback_ref
 
-    if llama is not None:
-        return
-
-    lib_dir = _resolve_llama_lib_dir()
+    lib_dir = str(Path(_resolve_llama_lib_dir()).resolve())
 
     # DLL 命名处理
     if sys.platform == "win32":
@@ -219,9 +227,14 @@ def init_llama_lib():
         GGML_BASE_DLL = "libggml-base.so"
         LLAMA_DLL = "libllama.so"
 
-    ggml = ctypes.CDLL(os.path.join(lib_dir, GGML_DLL))
-    ggml_base = ctypes.CDLL(os.path.join(lib_dir, GGML_BASE_DLL))
-    llama = ctypes.CDLL(os.path.join(lib_dir, LLAMA_DLL))
+    dll_scope = os.add_dll_directory(lib_dir) if sys.platform == "win32" else nullcontext()
+    with dll_scope:
+        ggml_base = ctypes.CDLL(os.path.join(lib_dir, GGML_BASE_DLL))
+        ggml = ctypes.CDLL(os.path.join(lib_dir, GGML_DLL))
+        llama = ctypes.CDLL(os.path.join(lib_dir, LLAMA_DLL))
+        load_backends = ggml.ggml_backend_load_all_from_path
+        load_backends.argtypes = [ctypes.c_char_p]
+        load_backends.restype = None
 
     # 设置日志回调
     LOG_CALLBACK = ctypes.CFUNCTYPE(None, ctypes.c_int, ctypes.c_char_p, ctypes.c_void_p)
@@ -233,10 +246,7 @@ def init_llama_lib():
     configure_logging(quiet=QUIET_LOGS)
 
     # 加载后端
-    ggml_backend_load_all = ggml.ggml_backend_load_all
-    ggml_backend_load_all.argtypes = []
-    ggml_backend_load_all.restype = None
-    ggml_backend_load_all()
+    load_backends(lib_dir.encode("utf-8"))
 
     llama_backend_init = llama.llama_backend_init
     llama_backend_init.argtypes = []
@@ -405,7 +415,7 @@ def init_llama_lib():
     llama_sampler_accept.restype = None
 
 
-def load_model(model_path: str):
+def load_model(model_path: str, n_gpu_layers: int = -1):
     """
     加载 GGUF 模型（自动处理初始化和路径编码）
     
@@ -415,27 +425,14 @@ def load_model(model_path: str):
     Returns:
         model: llama_model 指针
     """
-    lib_dir = Path(_resolve_llama_lib_dir())
-    model_path = Path(model_path)
-    model_rel = Path(relpath(model_path, lib_dir))
-
-    # 跳转到 dll 所在目录，并将其加到 Path
-    original_cwd = Path.cwd()
-    os.chdir(lib_dir)
-    if hasattr(os, 'add_dll_directory'):
-        os.add_dll_directory(os.getcwd())
-    os.environ['PATH'] = os.getcwd() + os.pathsep + os.environ['PATH']
-    logger.info(f"Changed directory to: {Path.cwd()}")
-
-    # 初始化 backend，载入模型
+    model_path = Path(model_path).resolve()
     init_llama_lib()
     model_params = llama_model_default_params()
+    model_params.n_gpu_layers = n_gpu_layers
     model = llama_model_load_from_file(
-        model_rel.as_posix().encode('utf-8'),
+        model_path.as_posix().encode('utf-8'),
         model_params
     )
-
-    os.chdir(original_cwd)
     if model:
         return model
     else:
@@ -469,7 +466,7 @@ def create_context(model, n_ctx=2048, n_batch=2048, n_ubatch=512, n_seq_max=1,
 class LlamaModel:
     """模型的面向对象封装"""
     def __init__(self, path, n_gpu_layers=-1):
-        self.ptr = load_model(path)
+        self.ptr = load_model(path, n_gpu_layers)
         if not self.ptr:
             raise RuntimeError(f"Failed to load llama model: {path}")
             
@@ -507,10 +504,12 @@ class LlamaModel:
         res = self.tokenize(text, add_special=False, parse_special=True)
         return res[0] if res else -1
 
-    def __del__(self):
+    def close(self):
         if hasattr(self, 'ptr') and self.ptr:
             llama_model_free(self.ptr)
             self.ptr = None
+
+    __del__ = close
 
 class LlamaContext:
     """上下文的面向对象封装"""
@@ -572,10 +571,12 @@ class LlamaContext:
         mem = llama_get_memory(self.ptr)
         llama_memory_clear(mem, True)
 
-    def __del__(self):
+    def close(self):
         if hasattr(self, 'ptr') and self.ptr:
             llama_free(self.ptr)
             self.ptr = None
+
+    __del__ = close
 
 class LlamaBatch:
     """Batch 的面向对象封装，支持直接属性访问"""

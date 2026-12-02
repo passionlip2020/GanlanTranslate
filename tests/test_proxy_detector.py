@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import os
+from concurrent.futures import ThreadPoolExecutor
+import threading
 from unittest.mock import patch
 
 from proxy_detector import (
@@ -111,7 +113,7 @@ class TestApplySystemProxy:
             assert os.environ["HTTP_PROXY"] == "http://new:8080"
 
     def test_none_proxies_returns_none(self):
-        with patch.dict(os.environ, {}, clear=True):
+        with patch.dict(os.environ, {}, clear=True), patch("proxy_detector.detect_system_proxy", return_value=None):
             assert apply_system_proxy(None) is None
 
     def test_refresh_clears_managed_proxy_when_system_proxy_removed(self):
@@ -147,3 +149,33 @@ class TestPrintProxyInfo:
         assert "HTTP" in captured.out
         assert "http://proxy:8080" in captured.out
         assert "HTTPS" in captured.out
+
+
+def test_proxy_refreshes_serialize_environment_changes(monkeypatch):
+    import proxy_detector
+
+    first_detecting, release, second_detecting = (threading.Event() for _ in range(3))
+    calls = []
+
+    def detect():
+        calls.append(threading.get_ident())
+        if len(calls) == 1:
+            first_detecting.set()
+            assert release.wait(3)
+            return {"https": "http://proxy:8443"}
+        second_detecting.set()
+        assert "GANLAN_MANAGED_PROXY_HTTPS_PROXY" not in os.environ
+        return None
+
+    monkeypatch.setattr(proxy_detector, "detect_system_proxy", detect)
+    with patch.dict(os.environ, {}, clear=True), ThreadPoolExecutor(max_workers=2) as pool:
+        first = pool.submit(refresh_system_proxy_env)
+        try:
+            assert first_detecting.wait(3)
+            second = pool.submit(refresh_system_proxy_env)
+            assert not second_detecting.wait(.08)
+        finally:
+            release.set()
+        assert first.result(timeout=3)["https"] == "http://proxy:8443"
+        assert second.result(timeout=3) is None
+        assert "HTTPS_PROXY" not in os.environ

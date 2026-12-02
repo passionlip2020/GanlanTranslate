@@ -119,19 +119,46 @@ def _float32_format(samplerate, channels):
     return fmt
 
 
-def _mix_format_text(mf, client):
-    """Describe the endpoint's shared-mode format for the log."""
+def _get_mix_format(mf, client):
+    """Copy the common header before releasing the WASAPI allocation."""
     pp_format = mf._ffi.new('WAVEFORMATEXTENSIBLE**')
     try:
         mf._com.check_error(client[0][0].lpVtbl.GetMixFormat(client[0], pp_format))
-    except Exception:
-        return '格式未知'
-    try:
-        fmt = _WaveFormatEx.from_address(int(mf._ffi.cast('uintptr_t', pp_format[0])))
-        return (f'格式 0x{fmt.wFormatTag:04X} / {fmt.nChannels}ch / '
-                f'{fmt.nSamplesPerSec}Hz / {fmt.wBitsPerSample}bit')
+        if pp_format[0] == mf._ffi.NULL:
+            raise RuntimeError('WASAPI returned an empty mix format')
+        address = int(mf._ffi.cast('uintptr_t', pp_format[0]))
+        return _WaveFormatEx.from_buffer_copy(ctypes.string_at(address, ctypes.sizeof(_WaveFormatEx)))
     finally:
-        mf._ole32.CoTaskMemFree(pp_format[0])
+        if pp_format[0] != mf._ffi.NULL:
+            mf._ole32.CoTaskMemFree(pp_format[0])
+
+
+def _query_microphone_mix_format(microphone):
+    from soundcard import mediafoundation as mf
+
+    client = microphone._audio_client()
+    try:
+        return _get_mix_format(mf, client)
+    finally:
+        mf._com.release(client)
+
+
+def _microphone_channels(microphone):
+    try:
+        return microphone.channels
+    except AssertionError:
+        # SoundCard 0.4.6 expects a 40-byte WAVEFORMATEXTENSIBLE property.
+        return _query_microphone_mix_format(microphone).nChannels
+
+
+def _microphone_format(microphone):
+    if hasattr(microphone, '_audio_client'):
+        try:
+            fmt = _query_microphone_mix_format(microphone)
+            return fmt.nChannels, fmt.nSamplesPerSec or 48000
+        except Exception:
+            pass
+    return microphone.channels, 48000
 
 
 def _float32_recorder(mf, client, samplerate, channels, blocksize, isloopback):
@@ -172,15 +199,16 @@ def _open_recorder(microphone, samplerate, channels, blocksize):
     isloopback = bool(getattr(microphone, 'isloopback', False))
     client = microphone._audio_client()
     try:
-        return mf._Recorder(client, samplerate, channels, blocksize, isloopback)
-    except AssertionError:
-        pass  # the assertions run before Initialize, so the client is still fresh
-    except BaseException:
-        mf._com.release(client)
-        raise
-    print(f'[Audio] 麦克风「{microphone.name}」的系统{_mix_format_text(mf, client)}，'
-          '改用 32 位浮点格式打开')
-    try:
+        fmt = _get_mix_format(mf, client)
+        if fmt.wFormatTag == _WAVE_FORMAT_EXTENSIBLE and fmt.cbSize == 22:
+            try:
+                return mf._Recorder(client, samplerate, channels, blocksize, isloopback)
+            except AssertionError:
+                pass  # Its assertions run before Initialize.
+        # Bypass SoundCard for 18-byte formats: its assertion also skips CoTaskMemFree.
+        print(f'[Audio] 麦克风「{microphone.name}」的系统格式 '
+              f'0x{fmt.wFormatTag:04X} / {fmt.nChannels}ch / '
+              f'{fmt.nSamplesPerSec}Hz / {fmt.wBitsPerSample}bit，改用 32 位浮点格式打开')
         return _float32_recorder(mf, client, samplerate, channels, blocksize, isloopback)
     except BaseException:
         mf._com.release(client)
@@ -215,8 +243,10 @@ class WasapiSession:
         self.microphone = microphone
         self.apartment = apartment
         self.device_id = PREFIX + str(microphone.id)
-        self.info = dict(index=0, name=microphone.name, maxInputChannels=microphone.channels,
-                         defaultSampleRate=48000, capture_all_channels=True)
+        channels, sample_rate = _microphone_format(microphone)
+        self.info = dict(index=0, name=microphone.name, maxInputChannels=channels,
+                         defaultSampleRate=sample_rate, capture_all_channels=True,
+                         prefer_native_rate=True)
 
     def get_device_info_by_index(self, index):
         if index != 0:
@@ -260,7 +290,7 @@ class WasapiAudioDevices:
             for microphone in microphones:
                 endpoint = str(microphone.id)
                 try:
-                    name, channels = microphone.name, microphone.channels
+                    name, channels = microphone.name, _microphone_channels(microphone)
                 except RuntimeError:
                     # An endpoint can disappear between enumeration and lookup.
                     continue

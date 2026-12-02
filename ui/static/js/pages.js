@@ -1,9 +1,3 @@
-/**
- * 「词语设置」「软件信息」两页
- * - 识别热词（hot_words）、翻译术语（terminology）：内置的只读展示，网页上改的是自定义那份
- * - 详情：开发者信息、特别鸣谢、运行信息（版本、目录，/api/app-info）
- * 打开对应页面时才拉数据（tabs.js 的 ganlan:page 事件）。
- */
 (function () {
     'use strict';
 
@@ -389,8 +383,8 @@
         }
     }
 
-    async function copyDevEmail() {
-        const node = byId('dev-email');
+    async function copyDevEmail(elementId) {
+        const node = byId(elementId || 'dev-email');
         const text = node ? node.textContent.trim() : '';
         let ok = false;
         try {
@@ -443,15 +437,37 @@
     // ---------- 事件 ----------
 
     function onPage(page) {
-        if (page === 'words') {
+        if (page === 'lexicon') {
             loadHotWords();
             loadTerms();
-        } else if (page === 'about') {
+        } else if (page === 'system') {
             loadAbout();
         }
     }
 
+    let currentPage = 'home';
+    function setAppPage(page, { save = true } = {}) {
+        const target = byId('page-' + page);
+        if (!target || !['home', 'translate', 'models', 'lexicon', 'system'].includes(page)) return;
+        currentPage = page;
+        document.querySelectorAll('.app-page').forEach(node => { node.hidden = node !== target; });
+        document.querySelectorAll('.app-page-btn').forEach(button => {
+            const selected = button.dataset.appPage === page;
+            button.classList.toggle('active', selected);
+            button.setAttribute('aria-pressed', String(selected));
+        });
+        byId('settings-actions').hidden = page === 'home';
+        if (save) localStorage.setItem('ganlan-ui-page', page);
+        window.scrollTo(0, 0);
+        document.dispatchEvent(new CustomEvent('ganlan:page', { detail: { page } }));
+    }
+    window.GanlanUiPages = { setAppPage, getPage: () => currentPage };
+
     function init() {
+        document.querySelectorAll('.app-page-btn').forEach(button => {
+            button.addEventListener('click', () => setAppPage(button.dataset.appPage));
+        });
+        setAppPage('home', { save: false });
         document.querySelectorAll('#hot-words-tabs [data-hot-lang]').forEach((btn) => {
             btn.addEventListener('click', () => {
                 const input = byId('hot-words-input');

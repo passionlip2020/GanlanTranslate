@@ -28,6 +28,7 @@ _ADAPTER_GET_DESC = 8            # IDXGIAdapter::GetDesc
 _DEVICE_CREATE_TEXTURE2D = 5     # ID3D11Device::CreateTexture2D
 _CTX_MAP = 14                    # ID3D11DeviceContext::Map
 _CTX_UNMAP = 15
+_CTX_COPY_SUBRESOURCE_REGION = 46
 _CTX_COPY_RESOURCE = 47
 _CTX_UPDATE_SUBRESOURCE = 48
 _CTX_FLUSH = 111                 # 用延迟上下文验证过：112 = GetType、114 = FinishCommandList
@@ -62,6 +63,10 @@ class _Texture2DDesc(Structure):
 
 class _MappedSubresource(Structure):
     _fields_ = [('pData', c_void_p), ('RowPitch', c_uint), ('DepthPitch', c_uint)]
+
+
+class _Box(Structure):
+    _fields_ = [(field, c_uint) for field in ('left', 'top', 'front', 'right', 'bottom', 'back')]
 
 
 class _AdapterDesc(Structure):

@@ -1,0 +1,86 @@
+{
+  "controller_type": "vive_controller",
+  "category": "steamvr_input",
+  "name": "Ganlan Spatial Translation",
+  "description": "Trigger, grip, stick, poses and haptics",
+  "bindings": {
+    "/actions/spatial": {
+      "poses": [
+        {
+          "path": "/user/hand/left/pose/raw",
+          "output": "/actions/spatial/in/hand_pose_left"
+        },
+        {
+          "path": "/user/hand/right/pose/raw",
+          "output": "/actions/spatial/in/hand_pose_right"
+        }
+      ],
+      "haptics": [
+        {
+          "path": "/user/hand/left/output/haptic",
+          "output": "/actions/spatial/out/haptic_left"
+        },
+        {
+          "path": "/user/hand/right/output/haptic",
+          "output": "/actions/spatial/out/haptic_right"
+        }
+      ],
+      "sources": [
+        {
+          "path": "/user/hand/left/input/trigger",
+          "mode": "button",
+          "inputs": {
+            "click": {
+              "output": "/actions/spatial/in/trigger"
+            }
+          }
+        },
+        {
+          "path": "/user/hand/left/input/grip",
+          "mode": "button",
+          "inputs": {
+            "click": {
+              "output": "/actions/spatial/in/grip"
+            }
+          }
+        },
+        {
+          "path": "/user/hand/left/input/trackpad",
+          "mode": "trackpad",
+          "inputs": {
+            "position": {
+              "output": "/actions/spatial/in/stick"
+            }
+          }
+        },
+        {
+          "path": "/user/hand/right/input/trigger",
+          "mode": "button",
+          "inputs": {
+            "click": {
+              "output": "/actions/spatial/in/trigger"
+            }
+          }
+        },
+        {
+          "path": "/user/hand/right/input/grip",
+          "mode": "button",
+          "inputs": {
+            "click": {
+              "output": "/actions/spatial/in/grip"
+            }
+          }
+        },
+        {
+          "path": "/user/hand/right/input/trackpad",
+          "mode": "trackpad",
+          "inputs": {
+            "position": {
+              "output": "/actions/spatial/in/stick"
+            }
+          }
+        }
+      ]
+    }
+  }
+}

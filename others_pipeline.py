@@ -21,7 +21,10 @@ from speech_recognizers.base_speech_recognizer import (
     SpeechRecognitionCallback,
 )
 from hot_words_manager import HotWordsManager
-from speech_recognizers.recognizer_factory import asr_auth_error_hint, create_recognizer, select_backend
+from speech_recognizers.recognizer_factory import (
+    asr_auth_error_hint, asr_credential_id, create_recognizer, validate_asr_model,
+)
+from speech_recognizers.session_switch import SessionCallback, retire_recognizer, suspend_recognizer_for_standby
 from streaming_translation import translate_with_backend
 from text_processor import (
     canonicalize_output_language,
@@ -42,6 +45,7 @@ def _is_session_close_race(message: str) -> bool:
 
 def _refresh_dashscope_task_id(recognizer) -> None:
     """每次重开都用新 task id。复用已结束的 id 时，服务端会直接关掉 websocket。"""
+    recognizer = getattr(recognizer, "_recognizer", recognizer)
     recognition = getattr(recognizer, "_recognition", None)
     if recognition is None:
         return
@@ -71,14 +75,12 @@ def others_context_prefix(target_lang: str) -> str:
     )
 
 
-def _resolve_others_asr_backend() -> str:
-    requested = (getattr(config, "OTHERS_ASR_BACKEND", "") or "").strip()
-    if not requested:
-        requested = config.PREFERRED_ASR_BACKEND
-    return select_backend(requested, config.VALID_ASR_BACKENDS)
+def resolve_others_asr():
+    self_model, others_model = config.selected_asr_models()
+    return config.resolve_asr_model(others_model or self_model)
 
 
-def _load_others_asr_vocab(backend: str, state) -> tuple[Optional[str], Optional[str], Optional[list]]:
+def _load_others_asr_vocab(backend: str, local_engine, state) -> tuple[Optional[str], Optional[str], Optional[list]]:
     """与自我同一套 HotWordsManager：即时 vocabulary / vocabulary_id / 语料文本。"""
     vocabulary_id = None
     corpus_text = None
@@ -107,7 +109,6 @@ def _load_others_asr_vocab(backend: str, state) -> tuple[Optional[str], Optional
         elif backend == "qwen":
             print(f"[Others/热词] Qwen 语料 {len(words)} 条")
         elif backend == "local":
-            local_engine = getattr(config, "LOCAL_ASR_ENGINE", "sensevoice")
             if local_engine == "qwen3-asr":
                 corpus_text = "\n".join(words)
                 print(f"[Others/热词] 本地 Qwen3-ASR 语料 {len(words)} 条")
@@ -208,6 +209,9 @@ class OthersRecognitionCallback(SpeechRecognitionCallback):
         print(f"[Others/ASR] 识别错误: {error}")
 
     def on_result(self, event: RecognitionEvent) -> None:
+        generation = self.state.others_audio_generation
+        if not self.state.others_enabled:
+            return
         text = (event.text or "").strip()
         if not text:
             return
@@ -226,20 +230,17 @@ class OthersRecognitionCallback(SpeechRecognitionCallback):
             return
 
         audio = getattr(self.state, "others_last_speech_audio", None)
-        if self._busy:
-            self._pending_finals.append((text, audio))
-            return
         loop = self.loop
         if loop and loop.is_running():
             loop.call_soon_threadsafe(
-                lambda t=text, a=audio: asyncio.ensure_future(
-                    self._handle_final(t, a), loop=loop
-                )
+                lambda: asyncio.create_task(self._handle_final(text, audio, generation))
             )
 
-    async def _handle_final(self, text: str, audio) -> None:
+    async def _handle_final(self, text: str, audio, generation) -> None:
+        if generation != self.state.others_audio_generation or not self.state.others_enabled:
+            return
         if self._busy:
-            self._pending_finals.append((text, audio))
+            self._pending_finals.append((text, audio, generation))
             return
         self._busy = True
         t0 = time.perf_counter()
@@ -298,6 +299,8 @@ class OthersRecognitionCallback(SpeechRecognitionCallback):
                     src_lang = lang if lang != "und" else None
 
                     def _do_translate():
+                        if generation != self.state.others_audio_generation or not self.state.others_enabled:
+                            return None
                         return translate_with_backend(
                             translator,
                             text,
@@ -320,6 +323,8 @@ class OthersRecognitionCallback(SpeechRecognitionCallback):
             else:
                 speaker = await speaker_fut
 
+            if generation != self.state.others_audio_generation or not self.state.others_enabled:
+                return
             try:
                 if self.state.translator is not None and hasattr(
                     self.state.translator, "add_external_speech"
@@ -350,14 +355,14 @@ class OthersRecognitionCallback(SpeechRecognitionCallback):
             )
         finally:
             self._busy = False
-            self.state.others_subtitles_state["ongoing"] = False
+            if generation == self.state.others_audio_generation:
+                self.state.others_subtitles_state["ongoing"] = False
             if self._pending_finals:
-                p_text, p_audio = self._pending_finals.popleft()
-                await self._handle_final(p_text, p_audio)
+                await self._handle_final(*self._pending_finals.popleft())
 
 
 async def others_translation_task(state) -> None:
-    """他人模式主循环（由 main.start_modes 单独启动，停止时被取消）。"""
+    """Keep loopback capture warm while the ASR feed is gated."""
     from local_asr.model_manager import download_silero, is_silero_cached
     from local_asr.vad_processor import VADProcessor
     from process_audio_capture import ProcessLoopbackCapture
@@ -371,24 +376,56 @@ async def others_translation_task(state) -> None:
     state.others_capture_status = "waiting"
     state.others_capture_pid = None
 
-    callback = OthersRecognitionCallback(state, speaker_registry)
-    callback.loop = asyncio.get_running_loop()
-
-    backend = _resolve_others_asr_backend()
-    callback.backend = backend
-    self_backend = select_backend(config.PREFERRED_ASR_BACKEND, config.VALID_ASR_BACKENDS)
-    print(f"[Others/ASR] 后端={backend}" + ("" if backend == self_backend else f"（自我={self_backend}）"))
-    vocabulary_id, corpus_text, hot_word_entries = _load_others_asr_vocab(backend, state)
+    selection = resolve_others_asr()
+    backend = selection[0]
+    print(f"[Others/ASR] 后端={backend}")
+    loop = asyncio.get_running_loop()
+    callback = session_callback = None
     recognizer = None
     capture: Optional[ProcessLoopbackCapture] = None
     vad: Optional[VADProcessor] = None
     # 用 -1 作哨兵，避免 pid/current 同为 None 时跳过首次状态更新
     current_pid: Optional[int] = -1
     recognition_started = False
+    feeding = False
+    retire_task = None
 
     print("[Others] 翻译他人管线已启动（等待 VRChat.exe）")
 
-    try:
+    def build_recognizer(selection, *, active):
+        backend, local_engine = selection
+        validate_asr_model(backend, local_engine)
+        callback = OthersRecognitionCallback(state, speaker_registry)
+        callback.loop = loop
+        callback.backend = backend
+        session_callback = SessionCallback(callback, backend, active=active)
+        vocabulary_id, corpus_text, hot_word_entries = _load_others_asr_vocab(backend, local_engine, state)
+        others_silence_s = config.clamp_vad_silence_duration(
+            float(getattr(config, "OTHERS_VAD_SILENCE_DURATION", 0.9))
+        )
+        extra_asr_kwargs = {}
+        if backend == "qwen_audio3":
+            corpus_text = None
+            extra_asr_kwargs["speaker_language"] = "multi"
+        recognizer = create_recognizer(
+            backend=backend,
+            local_engine=local_engine,
+            callback=session_callback,
+            sample_rate=config.SAMPLE_RATE,
+            audio_format=config.FORMAT_PCM,
+            source_language="auto",
+            vocabulary_id=vocabulary_id,
+            corpus_text=corpus_text,
+            hot_words=hot_word_entries,
+            enable_vad=config.ENABLE_VAD,
+            vad_threshold=config.VAD_THRESHOLD,
+            vad_silence_duration_ms=int(round(others_silence_s * 1000)),
+            keepalive_interval=config.KEEPALIVE_INTERVAL,
+            **extra_asr_kwargs,
+        )
+        return recognizer, callback, session_callback
+
+    def build_vad():
         if getattr(config, "VAD_ENABLED", True):
             try:
                 if not is_silero_cached():
@@ -419,36 +456,17 @@ async def others_translation_task(state) -> None:
                     f"最短={others_min_speech:.1f}s 静音={others_silence:.1f}s "
                     f"预缓冲={others_pre:.2f}s；自我仍用 LOCAL_VAD_*）"
                 )
+                return vad
             except Exception as exc:
                 print(f"[Others/VAD] 初始化失败，将直通送 ASR: {exc}")
-                vad = None
+        return None
 
-        others_silence_s = config.clamp_vad_silence_duration(
-            float(getattr(config, "OTHERS_VAD_SILENCE_DURATION", 0.9))
-        )
-        others_vad_ms = int(round(others_silence_s * 1000))
-        extra_asr_kwargs = {}
-        if backend == "qwen_audio3":
-            # 中文热词语料当上下文会把日语等外语往中文上带；他人只给多语言提示（热词表照常）
-            corpus_text = None
-            extra_asr_kwargs["speaker_language"] = "multi"
-        recognizer = create_recognizer(
-            backend=backend,
-            callback=callback,
-            sample_rate=config.SAMPLE_RATE,
-            audio_format=config.FORMAT_PCM,
-            # SOURCE_LANGUAGE 是「我说什么语言」，别人说什么语言不一定，固定自动识别
-            source_language="auto",
-            vocabulary_id=vocabulary_id,
-            corpus_text=corpus_text,
-            hot_words=hot_word_entries,
-            enable_vad=config.ENABLE_VAD,
-            vad_threshold=config.VAD_THRESHOLD,
-            vad_silence_duration_ms=others_vad_ms,
-            keepalive_interval=config.KEEPALIVE_INTERVAL,
-            **extra_asr_kwargs,
-        )
+    try:
+        recognizer, callback, session_callback = await asyncio.to_thread(build_recognizer, selection, active=False)
         state.others_recognition_instance = recognizer
+        state.others_asr_selection = selection
+        state.others_asr_credential_id = asr_credential_id(backend)
+        vad = await asyncio.to_thread(build_vad)
 
         pending = np.array([], dtype=np.float32)
         chunk_samples = 512 if config.SAMPLE_RATE == 16000 else 256
@@ -460,22 +478,96 @@ async def others_translation_task(state) -> None:
         long_cut_s = float(getattr(config, "OTHERS_LONG_SEGMENT_SECONDS", 6.0) or 0)
         long_cut_pause_s = float(getattr(config, "OTHERS_LONG_SEGMENT_PAUSE", 0.25) or 0)
         keepalive_silence = b"\x00" * (max(chunk_samples, 1600) * 2)
-        loop = asyncio.get_running_loop()
+        async def prepare_replacement(selection, *, verify=True):
+            replacement, next_callback, next_session = await asyncio.to_thread(
+                build_recognizer, selection, active=False,
+            )
+            try:
+                if verify:
+                    await asyncio.to_thread(next_session.start_and_wait, replacement)
+            except BaseException:
+                await retire_recognizer(state, replacement, executor=state.others_asr_executor)
+                raise
+
+            def install(started):
+                nonlocal recognizer, callback, session_callback, backend, recognition_started
+                nonlocal pending, vad_was_speaking, last_restart_at, last_asr_send
+                old = recognizer
+                session_callback.deactivate()
+                recognizer, callback, session_callback = replacement, next_callback, next_session
+                backend = selection[0]
+                recognition_started = started
+                pending = np.array([], dtype=np.float32)
+                vad_was_speaking = False
+                if vad is not None:
+                    vad.reset()
+                last_restart_at = 0.0
+                last_asr_send = time.time()
+                state.others_asr_selection = selection
+                state.others_asr_credential_id = asr_credential_id(backend)
+                state.others_recognition_instance = replacement
+                state.others_last_speech_audio = None
+                if started:
+                    next_session.activate()
+                return old
+
+            return replacement, next_session, install
+
+        state.prepare_others_asr = prepare_replacement
 
         async def _stop_recognizer() -> None:
             nonlocal recognition_started
-            if recognizer is None:
+            if recognizer is None or not recognition_started:
                 return
+            target = recognizer
+            recognition_started = False
             try:
-                await loop.run_in_executor(state.asr_send_executor, recognizer.stop)
+                await loop.run_in_executor(state.others_asr_executor, target.stop)
             except Exception:
                 pass
-            recognition_started = False
+            if target is recognizer:
+                callback.session_alive = False
+
+        def set_enabled(enabled):
+            nonlocal feeding, recognition_started, pending, vad_was_speaking, last_restart_at, retire_task
+            if feeding == enabled:
+                return
+            feeding = enabled
+            state.others_audio_generation += 1
+            if enabled:
+                last_restart_at = 0.0
+                return
+            pending = np.array([], dtype=np.float32)
+            vad_was_speaking = False
+            if vad is not None:
+                vad.reset()
+            state.others_last_speech_audio = None
+            session_callback.deactivate()
             callback.session_alive = False
+            callback._pending_finals.clear()
+            target = recognizer
+            recognition_started = False
+            # This runs after any in-flight send/start, and before any new one.
+            retire_task = loop.run_in_executor(
+                state.others_asr_executor, suspend_recognizer_for_standby, target, backend,
+            )
+            retire_task.add_done_callback(_log_suspend_failure)
+
+        def _log_suspend_failure(task):
+            if not task.cancelled() and task.exception() is not None:
+                logger.warning("[Others/ASR] 停止会话失败")
+
+        state.set_others_asr_enabled = set_enabled
+        state.others_warm = True
+        set_enabled(state.others_enabled and not state.mode_status['others'].startswith('standby'))
+
+        def can_feed(generation):
+            return feeding and state.others_enabled and generation == state.others_audio_generation
 
         async def _start_recognizer(force: bool = False) -> bool:
             nonlocal recognition_started, last_asr_send, last_restart_at
-            if recognizer is None:
+            generation = state.others_audio_generation
+            if recognizer is None or not can_feed(generation):
                 return False
             now_start = time.time()
             if now_start < callback.auth_blocked_until:
@@ -484,80 +576,104 @@ async def others_translation_task(state) -> None:
                 return False
             last_restart_at = now_start
             callback.utterance_seen = False
-            _refresh_dashscope_task_id(recognizer)
+            target = recognizer
+            _refresh_dashscope_task_id(target)
+
+            def start():
+                if not can_feed(generation):
+                    return False
+                target.start()
+                return True
+
             try:
-                await loop.run_in_executor(state.asr_send_executor, recognizer.start)
+                started = await loop.run_in_executor(state.others_asr_executor, start)
+                if not started or target is not recognizer or not can_feed(generation):
+                    return False
                 recognition_started = True
+                session_callback.activate()
                 last_asr_send = time.time()
                 print("[Others/ASR] 识别会话已启动")
                 return True
             except Exception as exc:
-                recognition_started = False
-                callback.session_alive = False
-                print(f"[Others/ASR] 启动失败: {exc}")
+                if target is recognizer:
+                    recognition_started = False
+                    callback.session_alive = False
+                logger.warning("[Others/ASR] 启动失败 (%s)", type(exc).__name__)
                 return False
 
         async def _pause_for_endpoint() -> None:
             """本地 VAD 判停后立刻 pause，让 DashScope 马上出终句（与自我翻译同一策略）。"""
             nonlocal recognition_started
-            if recognizer is None or not recognition_started:
+            if recognizer is None or not recognition_started or backend == "local":
                 return
+            target = recognizer
+            generation = state.others_audio_generation
             # start() 在 websocket 收到 task-started 之前就返回。这时 stop
             # 会让 SDK 在握手中收到 CLOSE，并打出 UnexpectedMessageReceived。
             # 已经有识别文本就可以断句；否则最多再等一小段，让握手完成。
             deadline = time.time() + 1.2
             while not callback.utterance_seen and time.time() < deadline:
-                if not recognition_started or recognizer is None:
+                if not recognition_started or target is not recognizer or not can_feed(generation):
                     return
                 await asyncio.sleep(0.05)
-            if recognizer is None or not recognition_started:
+            if target is not recognizer or not recognition_started or not can_feed(generation):
                 return
             try:
                 burst_ms = int(getattr(config, "OTHERS_VAD_END_BURST_MS", 200) or 0)
                 if burst_ms > 0:
                     n_bytes = max(320, int(config.SAMPLE_RATE * burst_ms / 1000) * 2)
                     await _send_asr(b"\x00" * n_bytes)
-                pause = getattr(recognizer, "pause", None)
+                if target is not recognizer or not can_feed(generation):
+                    return
+                pause = getattr(target, "pause", None)
                 if pause is not None:
-                    await loop.run_in_executor(state.asr_send_executor, pause)
+                    await loop.run_in_executor(state.others_asr_executor, pause)
                 else:
                     await _stop_recognizer()
                     return
-                recognition_started = False
+                if target is recognizer:
+                    recognition_started = False
                 print("[Others/ASR] VAD 静音，已补尾音并结束当前会话以出终句")
             except Exception as exc:
                 if _is_session_close_race(str(exc)):
                     print("[Others/ASR] 断句时识别连接已关闭，已忽略")
                 else:
                     print(f"[Others/ASR] pause 失败: {exc}")
-                await _stop_recognizer()
+                if target is recognizer:
+                    await _stop_recognizer()
 
         async def _send_asr(pcm_bytes: bytes) -> None:
             nonlocal last_asr_send
-            if recognizer is None or not pcm_bytes:
+            generation = state.others_audio_generation
+            if recognizer is None or not pcm_bytes or not can_feed(generation):
                 return
             if not recognition_started:
                 ok = await _start_recognizer(force=True)
                 if not ok:
                     return
+            target = recognizer
+
+            def send():
+                if can_feed(generation) and target is recognizer:
+                    target.send_audio_frame(pcm_bytes)
+
             try:
-                await loop.run_in_executor(
-                    state.asr_send_executor, recognizer.send_audio_frame, pcm_bytes
-                )
+                await loop.run_in_executor(state.others_asr_executor, send)
                 last_asr_send = time.time()
             except Exception as exc:
                 print(f"[Others/ASR] 发送失败，将重开会话: {exc}")
-                await _stop_recognizer()
+                if target is recognizer:
+                    await _stop_recognizer()
 
         while not state.stop_event.is_set():
             now = time.time()
             if now - last_pid_check > 2.0:
                 last_pid_check = now
-                pid = get_vrchat_pid()
+                pid = await asyncio.to_thread(get_vrchat_pid)
                 if pid != current_pid:
                     if capture is not None:
                         try:
-                            capture.stop()
+                            await asyncio.to_thread(capture.stop)
                         except Exception:
                             pass
                         capture = None
@@ -574,7 +690,6 @@ async def others_translation_task(state) -> None:
                         await loop.run_in_executor(None, capture.start, pid)
                         state.others_capture_status = "capturing"
                         print(f"[Others] 已挂接 VRChat.exe PID={pid}")
-                        await _start_recognizer()
                     except Exception as exc:
                         state.others_capture_status = f"error: {exc}"
                         print(f"[Others] 挂接失败: {exc}")
@@ -589,11 +704,13 @@ async def others_translation_task(state) -> None:
                 continue
 
             # 说话中才保活；静音应 pause 出终句，不要继续灌静音把会话拖到 23s
-            if vad is None and recognition_started and now - last_asr_send > 5.0:
+            if vad is None and backend != "local" and recognition_started and now - last_asr_send > 5.0:
                 await _send_asr(keepalive_silence)
 
+            frame_target = recognizer
+            frame_generation = state.others_audio_generation
             pcm = await loop.run_in_executor(None, capture.read, 0.15)
-            if not pcm:
+            if not pcm or frame_target is not recognizer or not can_feed(frame_generation):
                 continue
 
             samples = np.frombuffer(pcm, dtype=np.int16).astype(np.float32) / 32768.0
@@ -609,8 +726,10 @@ async def others_translation_task(state) -> None:
                 await _send_asr(pcm)
                 continue
 
+            if backend == "local":
+                await _send_asr(pcm)
             pending = np.concatenate([pending, samples])
-            while pending.size >= chunk_samples:
+            while frame_target is recognizer and can_feed(frame_generation) and pending.size >= chunk_samples:
                 chunk = pending[:chunk_samples]
                 pending = pending[chunk_samples:]
                 segment = vad.process_chunk(chunk)
@@ -641,7 +760,7 @@ async def others_translation_task(state) -> None:
                         print(f"[Others/VAD] SILENCE (conf={conf:.3f})")
                         await _pause_for_endpoint()
 
-                if vad.is_speaking:
+                if frame_target is recognizer and can_feed(frame_generation) and vad.is_speaking and backend != "local":
                     frame_i16 = (
                         np.clip(chunk * 32767.0, -32768, 32767).astype(np.int16).tobytes()
                     )
@@ -657,20 +776,22 @@ async def others_translation_task(state) -> None:
 
     except asyncio.CancelledError:
         raise
-    except Exception as exc:
-        logger.exception("[Others] 管线异常: %s", exc)
-        state.others_capture_status = f"error: {exc}"
     finally:
+        state.others_warm = False
+        state.set_others_asr_enabled = None
+        state.prepare_others_asr = None
+        state.others_asr_selection = None
+        state.others_recognition_instance = None
         state.others_capture_status = "stopped"
         if capture is not None:
             try:
-                capture.stop()
+                await asyncio.to_thread(capture.stop)
             except Exception:
                 pass
-        if recognizer is not None and recognition_started:
-            try:
-                await asyncio.get_running_loop().run_in_executor(state.executor, recognizer.stop)
-            except Exception:
-                pass
+        if recognizer is not None:
+            session_callback.deactivate()
+            await retire_recognizer(state, recognizer, executor=state.others_asr_executor)
+        if retire_task is not None:
+            await asyncio.gather(retire_task, return_exceptions=True)
         speaker_registry.clear()
         print("[Others] 翻译他人管线已停止")

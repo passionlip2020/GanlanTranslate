@@ -54,7 +54,49 @@ VALID_ASR_BACKENDS = {'dashscope', 'qwen', 'qwen_audio3', 'local', 'custom_audio
 
 # 已废弃/即将下线的后端 → 迁移目标（阿里云 2026-10-10 下线 qwen3-asr-flash-realtime；
 # 1.1.2 删掉了 Soniox、豆包录音文件识别，旧配置里的这两个换成默认的 Qwen-Audio-3）
-DEPRECATED_ASR_BACKENDS = {'qwen': 'qwen_audio3', 'soniox': 'qwen_audio3', 'doubao_file': 'qwen_audio3'}
+DEPRECATED_ASR_BACKENDS = {
+    'soniox': 'qwen_audio3', 'doubao_file': 'qwen_audio3', 'qwen3-asr-flash-realtime': 'qwen',
+}
+ASR_MODEL_IDS = ('qwen_audio3', 'dashscope', 'qwen', 'custom_stt',
+                 'local:sensevoice', 'local:qwen3-asr')
+
+
+def normalize_asr_model(value, legacy_engine=None, *, allow_follow=False):
+    """Map persisted model selections and legacy backend/engine pairs to model IDs."""
+    model = str(value or '').strip()
+    if not model and allow_follow:
+        return ''
+    if model == 'local':
+        engine = legacy_engine or LOCAL_ASR_ENGINE
+        model = f'local:{engine if engine in _VALID_LOCAL_ASR_ENGINES else "sensevoice"}'
+    model = DEPRECATED_ASR_BACKENDS.get(model, model)
+    if model not in ASR_MODEL_IDS and model != 'custom_audio':
+        raise ValueError('Unknown ASR model')
+    return model
+
+
+def resolve_asr_model(model, *, international=None):
+    """Resolve a model ID to the backend and its per-session local engine."""
+    model = normalize_asr_model(model or 'qwen_audio3')
+    if international is None:
+        international = USE_INTERNATIONAL_ENDPOINT
+    if model == 'dashscope' and international:
+        return 'qwen_audio3', None
+    if model.startswith('local:'):
+        return 'local', model.split(':', 1)[1]
+    return model, None
+
+
+def selected_asr_models():
+    try:
+        self_model = normalize_asr_model(PREFERRED_ASR_BACKEND or 'qwen_audio3')
+    except ValueError:
+        self_model = 'qwen_audio3'
+    try:
+        others_model = normalize_asr_model(OTHERS_ASR_BACKEND, allow_follow=True)
+    except ValueError:
+        others_model = ''
+    return self_model, others_model
 
 # ============================================================================
 # 语音识别模型配置
@@ -105,7 +147,7 @@ LOCAL_VAD_MIN_SPEECH_DURATION = 1.0
 LOCAL_VAD_MAX_SPEECH_DURATION = 30.0
 LOCAL_VAD_SILENCE_DURATION = 0.8
 # 起声时拼接的预缓冲音频时长（秒），用于避免漏掉第一个字
-LOCAL_VAD_PRE_SPEECH_DURATION = 0.2
+LOCAL_VAD_PRE_SPEECH_DURATION = 0.35
 VAD_SILENCE_DURATION_MIN = 0.2
 VAD_SILENCE_DURATION_MAX = 6.0
 # 本地 VAD 判定说话结束后，给 DashScope 服务端断句补发合成静音的余量（毫秒）
@@ -160,6 +202,9 @@ ENABLE_VAD_GATING_VERBOSE = False
 SOURCE_LANGUAGE = 'auto'  # 翻译源语言（'auto' 为自动检测，或指定如 'en', 'ja' 等）
 TARGET_LANGUAGE = 'ja'  # 翻译目标语言（'zh-CN'=简体中文, 'en'=英文, 'ja'=日文 等）
 SECONDARY_TARGET_LANGUAGE = None  # 第二输出语言（可选，启用后将并行输出两种译文）
+SELF_CORRECTION_MODE = "off"  # off / rules / rules_llm
+SELF_CONFIRM_BEFORE_SEND = False
+SELF_ASR_GLOSSARY_FIX_ENABLED = False
 FALLBACK_LANGUAGE = 'en'  # 备用翻译语言（当源语言和目标语言相同时使用）
                            # 设置为 None（非字符串）则禁用备用语言功能
 
@@ -186,7 +231,7 @@ CONFIG_APPLIED_AT_MS = BACKEND_BOOT_MS
 
 def bump_config_applied_at_ms() -> int:
     global CONFIG_APPLIED_AT_MS
-    CONFIG_APPLIED_AT_MS = int(time.time() * 1000)
+    CONFIG_APPLIED_AT_MS = max(CONFIG_APPLIED_AT_MS + 1, int(time.time() * 1000))
     return CONFIG_APPLIED_AT_MS
 
 # ============================================================================
@@ -211,6 +256,10 @@ DEFAULT_LLM_TRANSLATION_FORMALITY = 'medium'
 DEFAULT_LLM_TRANSLATION_STYLE = 'standard'
 
 TRANSLATION_API_TYPE = DEFAULT_TRANSLATION_API_TYPE
+LOCAL_TRANSLATION_MODEL = 'qwen2.5-3b'
+LOCAL_TRANSLATION_CUSTOM_PATH = ''
+LOCAL_TRANSLATION_N_GPU_LAYERS = -1
+LOCAL_TRANSLATION_N_CTX = 2048
 
 # LLM（OpenAI 兼容接口）配置
 LLM_BASE_URL = DEFAULT_LLM_BASE_URL
@@ -278,7 +327,14 @@ ENABLE_TRANSLATION = True  # True: 识别后翻译文本
                            # False: 直接发送识别结果，不翻译
 
 # ---- 翻译他人（VRChat.exe 进程环回，与自我翻译并行） ----
-OTHERS_TRANSLATION_ENABLED = False
+TRANSLATION_TOGGLE_FIELDS = {
+    'self': 'SELF_TRANSLATION_ENABLED',
+    'others': 'OTHERS_TRANSLATION_ENABLED',
+    'screenshot': 'SCREENSHOT_TRANSLATION_ENABLED',
+}
+SELF_TRANSLATION_ENABLED = True
+OTHERS_TRANSLATION_ENABLED = True
+SCREENSHOT_TRANSLATION_ENABLED = True
 OTHERS_SPEAKER_SIMILARITY = 0.88
 OTHERS_HISTORY_LIMIT = 8
 # 空字符串：与自我使用同一 ASR 后端
@@ -295,21 +351,22 @@ OTHERS_LONG_SEGMENT_PAUSE = 0.25
 OTHERS_VAD_PRE_SPEECH_DURATION = 0.35
 OTHERS_VAD_END_BURST_MS = 200
 
-# ---- 屏幕翻译（截 VRChat.exe 窗口 → 图像识别 → LLM 翻译 → 屏幕悬浮窗，不发 OSC） ----
-SCREEN_TRANSLATION_ENABLED = False
-SCREEN_TARGET_LANGUAGE = "zh-CN"
-# 全局热键，留空则只能点悬浮窗按钮
-SCREEN_HOTKEY = "Ctrl+Alt+F8"
-# 图像识别模型（OpenAI 兼容接口）。Key 留空时用 DASHSCOPE_API_KEY
-SCREEN_OCR_BASE_URL = "https://dashscope.aliyuncs.com/compatible-mode/v1"
-SCREEN_OCR_MODEL = "qwen3.5-ocr"
+# VR 空间截图翻译的目标语言
+SPATIAL_TARGET_LANGUAGE = "zh-CN"
+SPATIAL_OCR_PROVIDER = "cloud"
+DEFAULT_SCREEN_OCR_BASE_URL = "https://dashscope.aliyuncs.com/compatible-mode/v1"
+DEFAULT_SCREEN_OCR_MODEL = "qwen3.5-ocr"
+SCREEN_OCR_BASE_URL = DEFAULT_SCREEN_OCR_BASE_URL
+SCREEN_OCR_MODEL = DEFAULT_SCREEN_OCR_MODEL
 SCREEN_OCR_API_KEY = ""
-SCREEN_OCR_TIMEOUT = 30
-# 一次最多翻译多少段文字
-SCREEN_MAX_BLOCKS = 20
+SCREEN_OCR_TIMEOUT = 30.0
+API_MODE = "custom"
 
-# ---- 显示方式：desktop = 桌面悬浮窗；vr = 把字幕推给 SteamVR 附属程序（手腕显示） ----
+# ---- 旧版显示方式与独立桌面/VR 悬浮窗开关 ----
 DISPLAY_MODE = "desktop"
+DESKTOP_OVERLAY_ENABLED = True
+VR_OVERLAY_ENABLED = True
+DESKTOP_SNIP_HOTKEY = "Alt+Shift+Q"
 # 主程序 → VR 附属程序的本机 UDP 端口（附属程序监听）
 VR_OVERLAY_UDP_PORT = 5012
 
@@ -386,10 +443,22 @@ TERMINOLOGY_ENABLED = True
 MIC_DEVICE_INDEX = None
 # WASAPI 端点 ID（上游自我识别采集使用）；为空则用系统默认麦克风
 MIC_DEVICE_ID = None
+MIC_AUTO_GAIN = True
+MIC_GAIN_DB = 0.0
+
+
+def clamp_mic_gain_db(v: float) -> float:
+    return min(24.0, max(0.0, float(v)))
 
 # 是否考虑游戏内麦克风的开关情况
 # 现在固定为 True：VRChat 麦克风没开时不跑自我识别（recognition_handler.is_effective_mic_control_enabled）
-ENABLE_MIC_CONTROL = True  # True: 根据 VRChat 麦克风状态控制识别的启动/停止
+SYNC_VRC_MIC_STATE = False
+ENABLE_MIC_CONTROL = SYNC_VRC_MIC_STATE  # Legacy alias
+
+
+def set_vrc_mic_sync(enabled: bool) -> None:
+    global SYNC_VRC_MIC_STATE, ENABLE_MIC_CONTROL
+    SYNC_VRC_MIC_STATE = ENABLE_MIC_CONTROL = enabled
                            # False: 程序启动时立即开始识别,忽略麦克风开关消息
 
 # 收到静音消息后延迟停止识别的秒数
@@ -569,13 +638,18 @@ def apply_cli_env() -> None:
     global BYPASS_OSC_UDP_PORT_CHECK, OSC_SEND_ERROR_MESSAGES
     global OSC_QUERY_ENABLED, OSCQUERY_APP_NAME
     global IPC_ENABLED, IPC_HOST, IPC_DISCOVERY_FILE
-    global OTHERS_TRANSLATION_ENABLED, OTHERS_SPEAKER_SIMILARITY, OTHERS_HISTORY_LIMIT
-    global OTHERS_ASR_BACKEND, OTHERS_TARGET_LANGUAGE
+    global SELF_TRANSLATION_ENABLED, OTHERS_TRANSLATION_ENABLED, SCREENSHOT_TRANSLATION_ENABLED
+    global OTHERS_SPEAKER_SIMILARITY, OTHERS_HISTORY_LIMIT
+    global PREFERRED_ASR_BACKEND, LOCAL_ASR_ENGINE, OTHERS_ASR_BACKEND, OTHERS_TARGET_LANGUAGE
     global OTHERS_VAD_THRESHOLD, OTHERS_VAD_MIN_SPEECH_DURATION
     global OTHERS_VAD_SILENCE_DURATION, OTHERS_VAD_PRE_SPEECH_DURATION
-    global OTHERS_VAD_END_BURST_MS
+    global OTHERS_VAD_END_BURST_MS, SPATIAL_TARGET_LANGUAGE
+    global SPATIAL_OCR_PROVIDER, SCREEN_OCR_BASE_URL, SCREEN_OCR_MODEL, SCREEN_OCR_API_KEY, SCREEN_OCR_TIMEOUT
 
     VAD_ENABLED = _read_env_bool('VAD_ENABLED', VAD_ENABLED)
+    SELF_TRANSLATION_ENABLED = _read_env_bool('SELF_TRANSLATION_ENABLED', SELF_TRANSLATION_ENABLED)
+    SCREENSHOT_TRANSLATION_ENABLED = _read_env_bool('SCREENSHOT_TRANSLATION_ENABLED', SCREENSHOT_TRANSLATION_ENABLED)
+    set_vrc_mic_sync(_read_env_bool('SYNC_VRC_MIC_STATE', _read_env_bool('ENABLE_MIC_CONTROL', SYNC_VRC_MIC_STATE)))
     OTHERS_TRANSLATION_ENABLED = _read_env_bool(
         'OTHERS_TRANSLATION_ENABLED', OTHERS_TRANSLATION_ENABLED
     )
@@ -588,7 +662,28 @@ def apply_cli_env() -> None:
     OTHERS_HISTORY_LIMIT = _read_env_int(
         'OTHERS_HISTORY_LIMIT', OTHERS_HISTORY_LIMIT, min_v=1, max_v=50
     )
-    OTHERS_ASR_BACKEND = (_read_first_env('OTHERS_ASR_BACKEND', default=OTHERS_ASR_BACKEND) or "").strip()
+    LOCAL_ASR_ENGINE = _read_first_env('LOCAL_ASR_ENGINE', default=LOCAL_ASR_ENGINE)
+    PREFERRED_ASR_BACKEND = _read_first_env(
+        'ASR_MODEL', 'ASR_BACKEND', 'PREFERRED_ASR_BACKEND', default=PREFERRED_ASR_BACKEND
+    )
+    OTHERS_ASR_BACKEND = _read_first_env(
+        'OTHERS_ASR_MODEL', 'OTHERS_ASR_BACKEND', default=OTHERS_ASR_BACKEND
+    )
+    PREFERRED_ASR_BACKEND, OTHERS_ASR_BACKEND = selected_asr_models()
+    SPATIAL_TARGET_LANGUAGE = _read_first_env(
+        'SPATIAL_TARGET_LANGUAGE', 'SCREEN_TARGET_LANGUAGE', default=SPATIAL_TARGET_LANGUAGE
+    )
+    provider = _read_first_env('SPATIAL_OCR_PROVIDER', default=SPATIAL_OCR_PROVIDER)
+    SPATIAL_OCR_PROVIDER = provider if provider in ('cloud', 'local') else 'cloud'
+    SCREEN_OCR_BASE_URL = _read_first_env('SCREEN_OCR_BASE_URL', default=SCREEN_OCR_BASE_URL)
+    SCREEN_OCR_MODEL = _read_first_env('SCREEN_OCR_MODEL', default=SCREEN_OCR_MODEL)
+    SCREEN_OCR_API_KEY = _read_first_env('SCREEN_OCR_API_KEY', default=SCREEN_OCR_API_KEY)
+    try:
+        timeout = float(_read_first_env('SCREEN_OCR_TIMEOUT', default=SCREEN_OCR_TIMEOUT))
+        if 0 < timeout < float('inf'):
+            SCREEN_OCR_TIMEOUT = timeout
+    except (TypeError, ValueError):
+        pass
     raw_ot_lang = (_read_first_env('OTHERS_TARGET_LANGUAGE', default='') or "").strip()
     if raw_ot_lang:
         OTHERS_TARGET_LANGUAGE = raw_ot_lang
@@ -706,6 +801,8 @@ def apply_cli_env() -> None:
 def get_default_ui_config() -> dict:
     """Return a fresh copy of the browser-managed configuration defaults."""
     return {
+        'toggles': {'self': True, 'others': True, 'screenshot': True},
+        'sync_vrc_mic_state': False,
         'asr': {
             'preferred_backend': 'qwen',
             'keepalive_interval': 30,
@@ -719,9 +816,10 @@ def get_default_ui_config() -> dict:
             'min_speech_duration': 1.0,
             'max_speech_duration': 30.0,
             'silence_duration': 0.8,
-            'pre_speech_duration': 0.2,
+            'pre_speech_duration': 0.35,
         },
         'translation': {
+            'self_confirm_before_send': False,
             'enable_translation': True,
             'source_language': 'auto',
             'target_language': 'ja',
@@ -743,10 +841,19 @@ def get_default_ui_config() -> dict:
             'enable_reverse_translation': False,
             'show_original_and_lang_tag': True,
         },
+        'local_translation': {
+            'model': 'qwen2.5-3b',
+            'custom_path': '',
+            'n_gpu_layers': -1,
+            'n_ctx': 2048,
+        },
         'mic_control': {
+            'sync_vrc_mic_state': False,
             'enable_mic_control': False,
             'mute_delay_seconds': 0.2,
             'mic_device_index': None,
+            'mic_auto_gain': True,
+            'mic_gain_db': 0.0,
             'enable_double_mute_clear': True,
         },
         'language_detector': {
@@ -760,8 +867,15 @@ def get_default_ui_config() -> dict:
             'exclude_self_language': True,
             'min_samples': 3,
         },
+        'spatial': {
+            'target_language': 'zh-CN', 'ocr_provider': 'cloud',
+            'ocr_base_url': DEFAULT_SCREEN_OCR_BASE_URL, 'ocr_model': DEFAULT_SCREEN_OCR_MODEL,
+        },
+        'desktop_overlay_enabled': True,
+        'vr_overlay_enabled': True,
         'panel': {
             'width': 600,
+            'desktop_snip_hotkey': 'Alt+Shift+Q',
         },
         'osc': {
             'send_target_port': 9000,
@@ -771,7 +885,7 @@ def get_default_ui_config() -> dict:
             'send_error_messages': False,
         },
         'others_translation': {
-            'enabled': False,
+            'enabled': True,
             'asr_backend': '',
             'target_language': 'zh-CN',
         },

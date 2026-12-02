@@ -102,6 +102,8 @@ class _QwenOmniCallbackAdapter(OmniRealtimeCallback):
         session_id = session.get("id")
         if session_id:
             self._recognizer._update_session_id(str(session_id))
+        if ready := getattr(self._user_callback, "on_session_ready", None):
+            ready()
 
     def _handle_speech_started(self, message: Dict[str, Any]) -> None:
         self._recognizer._mark_input_speech_started(message.get("item_id"))
@@ -292,6 +294,12 @@ class QwenSpeechRecognizer(SpeechRecognizer):
             raise
 
     def stop(self) -> None:
+        self._stop(commit=True)
+
+    def pause_for_standby(self) -> None:
+        self._stop(commit=False)
+
+    def _stop(self, *, commit: bool) -> None:
         # 标记服务不应该运行（禁用自动重连）
         with self._lock:
             self._should_run = False
@@ -306,7 +314,7 @@ class QwenSpeechRecognizer(SpeechRecognizer):
             self._closing_conversations.clear()
         
         conversation = self._teardown_conversation(close=False)
-        if conversation is not None and not self._enable_turn_detection:
+        if conversation is not None and commit and not self._enable_turn_detection:
             with suppress(Exception):
                 conversation.commit()
         if conversation is not None:

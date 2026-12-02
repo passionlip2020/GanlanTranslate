@@ -49,43 +49,52 @@ def test_mode_state_mapping():
 
 
 def test_clicking_a_mode_starts_or_stops_it(menu):
-    menu._on_status({'modes': {'self': 'running', 'others': 'stopped', 'screen': 'error: 没有填 Key'}})
+    menu._on_status({
+        'modes': {'self': 'running', 'others': 'stopped'},
+        'toggles': {'self': True, 'others': False, 'screenshot': True},
+    })
     menu.calls.clear()
     menu._toggle_mode('self')
     menu._toggle_mode('others')
-    menu._toggle_mode('screen')
-    assert ('/modes/stop', {'modes': ['self']}) in menu.calls
-    # 和 VR 附属程序一样：Key 用网页推过来的那份
-    assert ('/modes/start', {'modes': ['others'], 'api_keys': {}}) in menu.calls
-    assert ('/modes/start', {'modes': ['screen'], 'api_keys': {}}) in menu.calls
+    menu._toggle_mode('screenshot')
+    assert ('/toggles', {'self': False}) in menu.calls
+    assert ('/toggles', {'others': True}) in menu.calls
+    assert ('/toggles', {'screenshot': False}) in menu.calls
+    assert set(menu._mode_rows) == {'self', 'others', 'screenshot'}
     assert not menu._pending
 
 
-def test_render_states_vr_and_error_tooltip(menu):
-    menu._on_status({'modes': {'self': 'running', 'others': 'stopped', 'screen': 'error: 没有填 Key'},
-                     'display_mode': 'desktop'})
+def test_render_states_dual_overlays_and_error_tooltip(menu):
+    menu._on_status({
+        'modes': {'self': 'running', 'others': 'error: 没有填 Key'},
+        'toggles': {'self': True, 'others': True, 'screenshot': True},
+        'desktop_overlay_enabled': True,
+        'vr_overlay_enabled': True,
+    })
     menu._render()
     row, _, name, state = menu._mode_rows['self']
-    assert (name.text(), state.text()) == ('自我翻译', '运行中')
-    assert '没有填 Key' in menu._mode_rows['screen'][0].toolTip()
-    assert not menu._chips_row.isHidden() and menu._vr_hint.isHidden()
+    assert (name.text(), state.text()) == ('自我翻译', '已开启')
+    assert '没有填 Key' in menu._mode_rows['others'][0].toolTip()
+    assert not menu._chips_row.isHidden()
+    assert menu._chips['desktop'].isChecked() and menu._chips['vr'].isChecked()
 
-    menu._on_status({'modes': {}, 'display_mode': 'vr'})
+
+def test_overlay_chips_toggle_desktop_and_vr_independently(menu, monkeypatch):
+    monkeypatch.setattr(panel_launcher, 'running_roles', lambda: {'unified'})
+    menu._on_status({'desktop_overlay_enabled': True, 'vr_overlay_enabled': True})
+    menu.calls.clear()
     menu._render()
-    assert menu._chips_row.isHidden() and not menu._vr_hint.isHidden()
+    assert menu._chips['desktop'].isChecked() and menu._chips['vr'].isChecked()
 
+    menu._toggle_overlay('desktop')
+    menu._toggle_overlay('vr')
+    assert ('/close-panel', {'role': 'unified'}) in menu.calls
+    assert ('/vr/overlay-enabled', {'enabled': False}) in menu.calls
 
-def test_panel_chips_open_and_close_one_role(menu, monkeypatch):
-    opened = {'others'}
-    actions = []
-    monkeypatch.setattr(panel_launcher, 'running_roles', lambda: set(opened))
-    monkeypatch.setattr(panel_launcher, 'close_panel', lambda role: actions.append(('close', role)))
-    monkeypatch.setattr(panel_launcher, 'launch_panel_like_last', lambda role: actions.append(('open', role)))
-    menu._render()
-    assert menu._chips['others'].isChecked() and not menu._chips['self'].isChecked()
-    menu._toggle_panel('others')
-    menu._toggle_panel('self')
-    assert actions == [('close', 'others'), ('open', 'self')]
+    monkeypatch.setattr(panel_launcher, 'running_roles', lambda: set())
+    menu.calls.clear()
+    menu._toggle_overlay('desktop')
+    assert ('/open-panel', {'role': 'unified', 'floating_mode': True}) in menu.calls
 
 
 class _FakeProc:
@@ -114,12 +123,12 @@ def test_panel_launcher_per_role(monkeypatch):
     # 网页打开过一次：记住置顶、快捷语言；托盘照着开
     panel_launcher.launch_panel(floating_mode=False, quick_lang_enabled=False, quick_langs=['ja', 'en', 'ko', 'fr'],
                                 role='self', window_x=80, window_y=80)
-    assert panel_launcher.launch_panel_like_last('screen')
-    assert panel_launcher.running_roles() == {'self', 'screen'}
+    assert panel_launcher.launch_panel_like_last('others')
+    assert panel_launcher.running_roles() == {'self', 'others'}
     cmd = ' '.join(started[-1])
-    assert 'quick_lang_bar=0' in cmd and 'quick_lang=fr' in cmd and 'role=screen' in cmd
-    assert 'floating-off' in cmd and cmd.endswith(' 80 520')
+    assert 'quick_lang_bar=0' in cmd and 'quick_lang=fr' in cmd and 'role=others' in cmd
+    assert 'floating-off' in cmd and cmd.endswith(' 80 270')
 
     assert panel_launcher.close_panel('self') is True
-    assert panel_launcher.running_roles() == {'screen'}
+    assert panel_launcher.running_roles() == {'others'}
     assert panel_launcher.close_panel('self') is False

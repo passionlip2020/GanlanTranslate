@@ -6,7 +6,7 @@ import os
 from typing import List, Dict, Optional
 from dashscope.audio.asr import VocabularyService
 import logging
-from resource_path import get_resource_path, get_user_data_path, ensure_dir
+from resource_path import get_hot_words_private_path, get_resource_path
 
 logger = logging.getLogger(__name__)
 
@@ -141,10 +141,6 @@ class HotWordsManager:
         """
         # 使用资源路径管理函数获取路径
         hot_words_dir = get_resource_path(self.HOT_WORDS_DIR)
-        hot_words_private_dir = get_user_data_path(self.HOT_WORDS_PRIVATE_DIR)
-        
-        # 确保私人热词目录存在
-        ensure_dir(hot_words_private_dir)
 
         all_hot_words = []
         
@@ -157,7 +153,7 @@ class HotWordsManager:
             file_path = os.path.join(hot_words_dir, f"{lang_file}.txt")
             if os.path.exists(file_path):
                 words += self.load_hot_words_from_file(file_path, lang_code)
-            file_path = os.path.join(hot_words_private_dir, f"{lang_file}.txt")
+            file_path = get_hot_words_private_path(f"{lang_file}.txt")
             if os.path.exists(file_path):
                 words += self.load_hot_words_from_file(file_path, lang_code)
             

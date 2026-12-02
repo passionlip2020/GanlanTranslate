@@ -1,6 +1,7 @@
 """语音识别器工厂模块，负责创建和配置识别器实例"""
 from __future__ import annotations
 
+import hashlib
 import os
 from typing import Any, Dict, Optional
 
@@ -91,20 +92,10 @@ def _to_dashscope_language(source_language: Optional[str]) -> Optional[str]:
 
 
 
-def _apply_recognition_endpoint() -> None:
-    """按国际版开关设置 Recognition（run-task）协议的 WebSocket 地址。
-
-    DashScope SDK 只提供全局配置项，这里显式写入两种取值之一，避免在
-    国际版/大陆版之间切换时残留上一次的地址。用户显式设置了 SDK 自带的
-    环境变量时以环境变量为准。
-    """
-    if os.getenv('DASHSCOPE_WEBSOCKET_BASE_URL'):
-        return
-
-    use_international = getattr(config, 'USE_INTERNATIONAL_ENDPOINT', False)
-    dashscope.base_websocket_api_url = (
+def _recognition_endpoint() -> str:
+    return os.getenv('DASHSCOPE_WEBSOCKET_BASE_URL') or (
         config.DASHSCOPE_RECOGNITION_URL_INTERNATIONAL
-        if use_international
+        if config.USE_INTERNATIONAL_ENDPOINT
         else config.DASHSCOPE_RECOGNITION_URL
     )
 
@@ -120,6 +111,39 @@ def init_dashscope_api_key() -> None:
     )
 
 
+def validate_asr_model(backend: str, local_engine: str | None) -> None:
+    if backend == 'local':
+        if not is_local_asr_build_enabled() or LocalSpeechRecognizer is None:
+            raise RuntimeError('当前版本的本地语音识别运行时不可用')
+        from local_asr.model_manager import get_engine_status
+
+        status = get_engine_status(local_engine)
+        if not status['model_cached']:
+            raise RuntimeError(f'请先下载 {status["display_name"]} 模型')
+        if not status['ready']:
+            issues = ', '.join(status['runtime_issues'])
+            raise RuntimeError(f'{status["display_name"]} 运行时或资源未就绪 {issues}'.strip())
+    elif not is_backend_available(backend):
+        raise RuntimeError(f'语音识别模型 {backend} 不可用，请检查 API 配置')
+
+
+def asr_credential_id(backend: str) -> str | None:
+    if backend in {'qwen', 'qwen_audio3', 'dashscope'}:
+        key = config.DASHSCOPE_API_KEY
+        endpoint = (config.USE_INTERNATIONAL_ENDPOINT, os.getenv('DASHSCOPE_WEBSOCKET_BASE_URL'))
+    elif backend in {'custom_audio', 'custom_stt'}:
+        key = config.CUSTOM_API_KEY
+        endpoint = (config.CUSTOM_API_BASE_URL, config.CUSTOM_API_MODEL)
+    else:
+        return None
+    key = str(key or '').strip()
+    return hashlib.sha256(repr((key, endpoint)).encode()).hexdigest() if key else ''
+
+
+def asr_credentials_missing(backend: str) -> bool:
+    return asr_credential_id(backend) == ''
+
+
 def create_recognizer(
     backend: str,
     callback: SpeechRecognitionCallback,
@@ -133,6 +157,7 @@ def create_recognizer(
     vad_threshold: float = 0.2,
     vad_silence_duration_ms: int = 800,
     keepalive_interval: int = 30,
+    local_engine: str | None = None,
     **extra_kwargs: Any
 ) -> SpeechRecognizer:
     """
@@ -188,6 +213,7 @@ def create_recognizer(
             'turn_detection_threshold': vad_threshold,
             'turn_detection_silence_duration_ms': vad_silence_duration_ms,
             'keepalive_interval': keepalive_interval,
+            'conversation_kwargs': {'api_key': config.DASHSCOPE_API_KEY or None},
         }
         
         # 语言提示：仅 qwen 支持，且 source_language 不是 auto 时才传递
@@ -209,8 +235,6 @@ def create_recognizer(
         if QwenAudio3SpeechRecognizer is None:
             raise RuntimeError('QwenAudio3SpeechRecognizer 不可用，请安装相关依赖')
 
-        _apply_recognition_endpoint()
-
         recognition_kwargs = {
             'model': config.QWEN_AUDIO3_ASR_MODEL,
             'format': audio_format,
@@ -218,6 +242,8 @@ def create_recognizer(
             'corpus_text': corpus_text,
             'hot_words': hot_words,
             'speaker_language': source_language,
+            'base_address': _recognition_endpoint(),
+            'api_key': config.DASHSCOPE_API_KEY or None,
         }
 
         # 该模型自带语种检测，官方参数表也未列出 language_hints；实测服务端会
@@ -233,11 +259,15 @@ def create_recognizer(
         return MonoAudioSpeechRecognizer(recognizer, input_channels=input_channels)
 
     elif backend == 'dashscope':
+        if config.USE_INTERNATIONAL_ENDPOINT:
+            raise RuntimeError('Fun-ASR Realtime is unavailable on the international endpoint')
         recognition_kwargs = {
             'model': config.DASHSCOPE_ASR_MODEL,
             'format': audio_format,
             'sample_rate': sample_rate,
             'semantic_punctuation_enabled': False,
+            'base_address': _recognition_endpoint(),
+            'api_key': config.DASHSCOPE_API_KEY or None,
         }
         
         # 热词表
@@ -256,7 +286,7 @@ def create_recognizer(
         return MonoAudioSpeechRecognizer(recognizer, input_channels=input_channels)
     
     elif backend == 'local':
-        if LocalSpeechRecognizer is None:
+        if LocalSpeechRecognizer is None or not is_local_asr_build_enabled():
             raise RuntimeError('LocalSpeechRecognizer 不可用，请安装本地 ASR 相关依赖')
 
         recognizer = LocalSpeechRecognizer(
@@ -264,7 +294,9 @@ def create_recognizer(
             sample_rate=sample_rate,
             source_language=_normalize_local_asr_language(source_language),
             corpus_text=corpus_text,
+            engine=local_engine or config.LOCAL_ASR_ENGINE,
         )
+        recognizer.prepare()
         return MonoAudioSpeechRecognizer(recognizer, input_channels=input_channels)
 
     elif backend == 'custom_audio':
@@ -325,7 +357,7 @@ def create_recognizer(
         raise ValueError(f'不支持的识别后端: {backend}')
 
 
-def is_backend_available(backend: str) -> bool:
+def is_backend_available(backend: str, local_engine: str | None = None) -> bool:
     """
     检查指定后端是否可用
     
@@ -347,7 +379,7 @@ def is_backend_available(backend: str) -> bool:
     elif backend == 'local':
         if LocalSpeechRecognizer is None or not is_local_asr_build_enabled():
             return False
-        engine = getattr(config, 'LOCAL_ASR_ENGINE', 'sensevoice')
+        engine = local_engine or config.LOCAL_ASR_ENGINE
         return bool(is_local_asr_cached(engine))
     elif backend == 'custom_audio':
         if CustomAudioRecognizer is None:
@@ -379,7 +411,7 @@ def asr_auth_error_hint(message: str, backend: str = '') -> Optional[str]:
     if not any(marker in text for marker in _AUTH_ERROR_MARKERS):
         return None
     backend = backend or str(getattr(config, 'PREFERRED_ASR_BACKEND', '') or '')
-    if backend not in ('qwen_audio3', 'dashscope'):
+    if backend not in ('qwen', 'qwen_audio3', 'dashscope'):
         return 'API Key 无效，请在网页上检查识别服务的 Key'
     if getattr(config, 'USE_INTERNATIONAL_ENDPOINT', False):
         return ('API Key 无效：现在勾选了「国际版」。国内阿里云的 DashScope Key 要取消勾选'
@@ -398,10 +430,14 @@ def select_backend(preferred_backend: str, valid_backends: set) -> str:
     Returns:
         str: 最终选定的后端名称
     """
-    # 已下线的后端自动迁移（如 qwen3-asr-flash-realtime → qwen_audio3）
+    # 已下线的后端自动迁移。
     preferred_backend = getattr(config, 'DEPRECATED_ASR_BACKENDS', {}).get(
         preferred_backend, preferred_backend
     )
+
+    # An offline request must never fall through to a cloud recognizer.
+    if preferred_backend == 'local' or preferred_backend.startswith('local:'):
+        return 'local'
 
     # 验证首选后端是否有效
     if preferred_backend not in valid_backends:

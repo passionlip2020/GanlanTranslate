@@ -14,7 +14,7 @@ import sys
 from typing import Callable, Optional
 
 from PySide6.QtCore import QEvent, QFile, QIODevice, QObject, QPoint, QPointF, QRectF, QStandardPaths, QUrl, Qt, QTimer, Slot
-from PySide6.QtGui import QCloseEvent, QDesktopServices, QIcon
+from PySide6.QtGui import QColor, QCloseEvent, QDesktopServices, QIcon
 from PySide6.QtWidgets import QFileDialog, QMainWindow, QVBoxLayout, QWidget
 
 try:
@@ -31,7 +31,7 @@ if FRAMELESS:
 DEFAULT_UI_URL = "http://127.0.0.1:5001/"
 
 # 网页还没告诉我们之前（还在加载），最上面这么高（逻辑像素）一条先当拖动区
-DEFAULT_DRAG_HEIGHT = 32
+DEFAULT_DRAG_HEIGHT = 46
 
 _SAVE_DIALOG_TITLE = {"zh-CN": "保存文件", "en": "Save file", "ja": "ファイルを保存", "ko": "파일 저장"}
 _APP_TITLE = {"zh-CN": "甘岚翻译", "en": "Ganlan Translate", "ja": "甘嵐翻訳", "ko": "간란 번역"}
@@ -189,14 +189,14 @@ class MainWindow(QMainWindow):
         self.view: Optional[QWebEngineView] = None
 
         self.setWindowTitle(_app_title())
-        self.resize(1240, 920)
-        self.setMinimumSize(980, 720)
+        self.resize(960, 680)
+        self.setMinimumSize(800, 560)
         self._set_icon()
         if FRAMELESS:
             self.setWindowFlags(self.windowFlags() | Qt.WindowType.FramelessWindowHint)
 
-        # 窗口底色贴近杂志页，避免加载瞬间闪白
-        self.setStyleSheet("QMainWindow { background: #0A2115; }")
+        # Match the shell before the first web frame.
+        self.setStyleSheet("QMainWindow { background: #FBFCFA; }")
 
         central = QWidget()
         central.setObjectName("windowFrame")
@@ -219,6 +219,7 @@ class MainWindow(QMainWindow):
             script = _qwebchannel_script()
             if script is not None:
                 page.scripts().insert(script)
+        page.setBackgroundColor(QColor("#FBFCFA"))
         self.view.setPage(page)
 
         settings = self.view.settings()
@@ -239,15 +240,65 @@ class MainWindow(QMainWindow):
         if FRAMELESS:
             enable_native_frame(int(self.winId()))
 
+        self._hotkey_registered = False
+        self._desktop_hotkey_id = 0x474C
+        try:
+            import config as _app_config
+            self.register_desktop_hotkey(getattr(_app_config, "DESKTOP_SNIP_HOTKEY", "Alt+Shift+Q"))
+        except Exception:
+            pass
+
         # 若首屏未就绪，短延迟再试一次
         QTimer.singleShot(2500, self._ensure_loaded)
 
-    # --- 无标题栏 -----------------------------------------------------------
+    def register_desktop_hotkey(self, hotkey: str) -> bool:
+        """注册桌面拉框截屏翻译全局热键（Win32 RegisterHotKey，无需额外钩子库）。"""
+        if sys.platform != "win32":
+            return False
+        self.unregister_desktop_hotkey()
+        try:
+            import ctypes
+            from desktop_snip import resolve_hotkey
+
+            mods, vk = resolve_hotkey(hotkey)
+            hwnd = int(self.winId())
+            if ctypes.windll.user32.RegisterHotKey(hwnd, self._desktop_hotkey_id, mods, vk):
+                self._hotkey_registered = True
+                return True
+        except Exception as exc:
+            print(f"[desktop-snip] 注册全局热键 {hotkey!r} 失败: {exc!r}")
+        return False
+
+    def unregister_desktop_hotkey(self) -> None:
+        if sys.platform != "win32" or not getattr(self, "_hotkey_registered", False):
+            return
+        try:
+            import ctypes
+            ctypes.windll.user32.UnregisterHotKey(int(self.winId()), self._desktop_hotkey_id)
+        except Exception:
+            pass
+        self._hotkey_registered = False
+
+    # --- 无标题栏与全局热键 -------------------------------------------------
     def nativeEvent(self, event_type, message):  # noqa: N802
-        if FRAMELESS and bytes(event_type) == b"windows_generic_MSG":
-            result = handle_frame_message(message, self.devicePixelRatioF(), self._is_drag_point)
-            if result is not None:
-                return True, result
+        if sys.platform == "win32" and bytes(event_type) == b"windows_generic_MSG":
+            try:
+                import ctypes
+                from ctypes import wintypes
+
+                msg = wintypes.MSG.from_address(int(message))
+                if msg.message == 0x0312 and int(msg.wParam) == self._desktop_hotkey_id:
+                    import config as _app_config
+                    if bool(getattr(_app_config, "SCREENSHOT_TRANSLATION_ENABLED", True)):
+                        from qt_ui import trigger_desktop_snip
+                        trigger_desktop_snip()
+                    return True, 0
+            except Exception:
+                pass
+            if FRAMELESS:
+                result = handle_frame_message(message, self.devicePixelRatioF(), self._is_drag_point)
+                if result is not None:
+                    return True, result
         return super().nativeEvent(event_type, message)
 
     def showEvent(self, event) -> None:  # noqa: N802
@@ -312,7 +363,7 @@ class MainWindow(QMainWindow):
         """
         frame = self._frame_layout.parentWidget()
         self._frame_layout.setContentsMargins(0, 0, 0, 0)
-        frame.setStyleSheet("#windowFrame { background: #0A2115; }")
+        frame.setStyleSheet("#windowFrame { background: #FBFCFA; }")
 
     def _on_download_requested(self, download) -> None:
         """网页里的下载（导出预设等）：让用户选保存位置。"""
@@ -367,6 +418,7 @@ class MainWindow(QMainWindow):
     def release_web_view(self) -> None:
         """退出前销毁网页（页面是 view 的子对象，一起删），profile 要等页面没了再删。"""
         self._quit_requested = True
+        self.unregister_desktop_hotkey()
         self.hide()
         self.view.deleteLater()
 

@@ -1,0 +1,6 @@
+openvr==2.12.1401
+numpy
+Pillow
+rapidocr==3.10.0
+onnxruntime
+pytest

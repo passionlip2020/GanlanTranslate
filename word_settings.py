@@ -9,7 +9,9 @@ import os
 import re
 from typing import Dict, List
 
-from resource_path import ensure_dir, get_resource_path, get_user_data_path
+from resource_path import (
+    ensure_dir, get_hot_words_private_path, get_resource_path, get_user_data_path, get_writable_user_file,
+)
 
 HOT_WORDS_DIR = 'hot_words'
 HOT_WORDS_PRIVATE_DIR = 'hot_words_private'
@@ -49,7 +51,7 @@ def _read_words(path: str) -> List[str]:
 
 def _hot_words_path(private: bool, lang: str) -> str:
     if private:
-        return os.path.join(get_user_data_path(HOT_WORDS_PRIVATE_DIR), f'{lang}.txt')
+        return get_hot_words_private_path(f'{lang}.txt')
     return os.path.join(get_resource_path(HOT_WORDS_DIR), f'{lang}.txt')
 
 
@@ -153,8 +155,8 @@ def folder_paths() -> Dict[str, str]:
     """「软件信息」页可以打开的文件夹（只认这几个键，不接受任意路径）。"""
     return {
         'data': get_user_data_path(),
-        'hot_words': get_user_data_path(HOT_WORDS_PRIVATE_DIR),
+        'hot_words': os.path.dirname(get_hot_words_private_path('zh-cn.txt')),
         'terminology': get_user_data_path(TERMINOLOGY_PRIVATE_DIR),
-        'vr': get_user_data_path('vr_overlay'),
+        'vr': os.path.dirname(get_writable_user_file('vr_overlay/settings.json')),
         'plugins': get_user_data_path('plugins'),
     }

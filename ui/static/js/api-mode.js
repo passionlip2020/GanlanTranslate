@@ -1,14 +1,14 @@
 /**
  * 核心设置的「API 配置」（1.1.2，岚：API 可以选择两种大模式，百炼（懒人）模式及 OpenAI 兼容自定义）。
  *
- * - 百炼：只填一个阿里云百炼 Key，语音识别（Qwen-Audio-3 实时）、翻译、图像识别都用它，地址固定
- *   （勾了「国际版」就是 dashscope-intl）。三个模型可以改，放在「模型」里，每次打开都是折叠的。
- * - OpenAI 兼容：语音识别 / 翻译 / 图像识别各填各的地址、Key、模型。没填完的那一项打开时展开，
+ * - 百炼：只填一个阿里云百炼 Key，语音识别（Qwen-Audio-3 实时）和翻译都用它，地址固定
+ *   （勾了「国际版」就是 dashscope-intl）。两个模型可以改，放在「模型」里，每次打开都是折叠的。
+ * - OpenAI 兼容：语音识别 / 翻译各填各的地址、Key、模型。没填完的那一项打开时展开，
  *   填完的折叠。语音识别只用 OpenAI 兼容接口（/audio/transcriptions）——岚要求去掉「百炼实时识别」那个选择。
  *
  * 两种模式的输入框各是各的，切换模式不会把另一边填好的冲掉：
- *   百炼用 dashscope-api-key / use-international-endpoint / qwen-audio3-model / bailian-llm-model / bailian-ocr-model，
- *   兼容用 custom-api-* / llm-base-url / llm-api-key / llm-model / openai-compat-extra-body-json / screen-ocr-*。
+ *   百炼用 dashscope-api-key / use-international-endpoint / qwen-audio3-model / bailian-llm-model，
+ *   兼容用 custom-api-* / llm-base-url / llm-api-key / llm-model / openai-compat-extra-body-json。
  * 发给后端时按当前模式取（effective()），main.js 的 saveConfig、启动检查、悬浮窗都走这里。
  * Key 只在浏览器表单里（和以前一样）。
  */
@@ -31,7 +31,6 @@
     const OLD_DEFAULT_MODELS = {
         'qwen-audio3-model': ['qwen-audio-3.0-asr-flash-streaming', DEFAULT_MODELS.asr],
         'bailian-llm-model': ['qwen3.5-flash', DEFAULT_MODELS.llm],
-        'bailian-ocr-model': ['qwen-vl-ocr', DEFAULT_MODELS.ocr],
     };
 
     function upgradeOldDefaultModels() {
@@ -41,15 +40,15 @@
             if (el && el.value.trim() === oldValue) { el.value = newValue; changed = true; }
         });
         // 兼容模式里填的是百炼地址、模型也是旧默认的，一起换
-        [['llm-base-url', 'llm-model', 'bailian-llm-model'], ['screen-ocr-base-url', 'screen-ocr-model', 'bailian-ocr-model']]
-            .forEach(([urlId, modelId, bailianId]) => {
-                const model = byId(modelId);
-                const [oldValue, newValue] = OLD_DEFAULT_MODELS[bailianId];
-                if (model && isDashscopeUrl(val(urlId)) && model.value.trim() === oldValue) { model.value = newValue; changed = true; }
-            });
+        const model = byId('llm-model');
+        const [oldValue, newValue] = OLD_DEFAULT_MODELS['bailian-llm-model'];
+        if (model && isDashscopeUrl(val('llm-base-url')) && model.value.trim() === oldValue) {
+            model.value = newValue;
+            changed = true;
+        }
         return changed;
     }
-    const SUBS = ['asr', 'llm', 'ocr'];
+    const SUBS = ['asr', 'llm'];
 
     const byId = (id) => document.getElementById(id);
     const val = (id) => (byId(id)?.value || '').trim();
@@ -58,6 +57,7 @@
 
     let mode = 'bailian';
     let ready = false;
+    let ocrKeyMode;
 
     function isDashscopeUrl(url) {
         return /^https?:\/\/dashscope(-intl)?\.aliyuncs\.com\b/i.test(String(url || '').trim());
@@ -69,6 +69,28 @@
 
     function bailianBaseUrl() {
         return international() ? BAILIAN_URL_INTL : BAILIAN_URL;
+    }
+
+    function ocrKeyStorage() {
+        return mode === 'bailian' ? 'bailian_ocr_api_key' : 'screen_ocr_api_key';
+    }
+
+    function loadOcrKey() {
+        const input = byId('screen-ocr-api-key');
+        if (!input || ocrKeyMode === mode) return;
+        input.value = localStorage.getItem(ocrKeyStorage()) ?? '';
+        input.type = 'password';
+        ocrKeyMode = mode;
+        window.updateSecretVisibilityToggleState?.(byId('screen-ocr-api-key-visibility-toggle'), input);
+    }
+
+    function ocrProvider() {
+        return val('spatial-ocr-provider') === 'local' ? 'local' : 'cloud';
+    }
+
+    function ocrKeyUpdate() {
+        const value = val('screen-ocr-api-key');
+        return value || (localStorage.getItem(ocrKeyStorage()) !== null ? '' : undefined);
     }
 
     // ---------- 当前模式实际用的值 ----------
@@ -86,15 +108,17 @@
         const url = val('custom-api-base-url');
         const model = val('custom-api-model');
         if (!isDashscopeUrl(url) || !/(streaming|realtime)/i.test(model)) return null;
-        return { model, key: val('custom-api-key'), international: /dashscope-intl/i.test(url) };
+        const backend = /^qwen3-asr-/i.test(model) ? 'qwen'
+            : /^fun-asr-/i.test(model) ? 'dashscope' : 'qwen_audio3';
+        return { backend, model, key: val('custom-api-key'), international: /dashscope-intl/i.test(url) };
     }
 
-    function effective() {
+    function effective(explicit = val('asr-backend')) {
         const dashscopeKey = val('dashscope-api-key');
-        const realtime = compatRealtimeAsr();
+        const realtime = explicit ? null : compatRealtimeAsr();
         const plan = {
             mode,
-            asrBackend: usesBailianAsr() || realtime ? 'qwen_audio3' : 'custom_stt',
+            asrBackend: explicit || realtime?.backend || (usesBailianAsr() ? 'qwen_audio3' : 'custom_stt'),
             dashscopeKey,
             asrModel: realtime ? realtime.model : (val('qwen-audio3-model') || DEFAULT_MODELS.asr),
             // 发给后端的百炼 Key / 国际版（兼容模式走百炼实时识别时用语音识别那块的）
@@ -104,8 +128,7 @@
         };
         if (mode === 'bailian') {
             plan.llm = { baseUrl: bailianBaseUrl(), model: val('bailian-llm-model') || DEFAULT_MODELS.llm, key: dashscopeKey, extraBody: BAILIAN_EXTRA_BODY };
-            // 识别图片的地址给国内的；后端勾了「国际版」时自己换成 intl。Key 留空 = 后端用百炼 Key
-            plan.ocr = { baseUrl: BAILIAN_URL, model: val('bailian-ocr-model') || DEFAULT_MODELS.ocr, key: '' };
+            plan.ocr = { baseUrl: bailianBaseUrl(), model: val('bailian-ocr-model') || DEFAULT_MODELS.ocr, key: val('screen-ocr-api-key') };
         } else {
             plan.llm = { baseUrl: val('llm-base-url'), model: val('llm-model'), key: val('llm-api-key'), extraBody: val('openai-compat-extra-body-json') };
             plan.ocr = { baseUrl: val('screen-ocr-base-url'), model: val('screen-ocr-model'), key: val('screen-ocr-api-key') };
@@ -116,7 +139,6 @@
     function subComplete(name) {
         if (name === 'asr') return Boolean(val('custom-api-base-url') && val('custom-api-key') && val('custom-api-model'));
         if (name === 'llm') return Boolean(val('llm-base-url') && val('llm-api-key') && val('llm-model'));
-        if (name === 'ocr') return Boolean(val('screen-ocr-base-url') && val('screen-ocr-api-key') && val('screen-ocr-model'));
         return false;
     }
 
@@ -129,9 +151,9 @@
     function keysFilled() {
         if (mode === 'bailian') {
             const has = Boolean(val('dashscope-api-key'));
-            return { asr: has, llm: has, ocr: has };
+            return { asr: has, llm: has };
         }
-        return { asr: subComplete('asr'), llm: Boolean(val('llm-api-key')), ocr: Boolean(val('screen-ocr-api-key')) };
+        return { asr: subComplete('asr'), llm: Boolean(val('llm-api-key')) };
     }
 
     // ---------- 画界面 ----------
@@ -176,18 +198,16 @@
 
     function summarize() {
         const llmModel = val('bailian-llm-model') || DEFAULT_MODELS.llm;
-        const ocrModel = val('bailian-ocr-model') || DEFAULT_MODELS.ocr;
         const asrModel = val('qwen-audio3-model') || DEFAULT_MODELS.asr;
         const modelsSummary = byId('bailian-models-summary');
-        if (modelsSummary) modelsSummary.textContent = [asrModel, llmModel, ocrModel].join(' · ');
+        if (modelsSummary) modelsSummary.textContent = [asrModel, llmModel].join(' · ');
 
         const asrSummary = byId('api-sub-asr-summary');
         if (asrSummary) asrSummary.textContent = val('custom-api-model') || t('api.status.notSet');
         const llmSummary = byId('api-sub-llm-summary');
         if (llmSummary) llmSummary.textContent = val('llm-model') || t('api.status.notSet');
-        const ocrSummary = byId('api-sub-ocr-summary');
-        if (ocrSummary) ocrSummary.textContent = val('screen-ocr-model') || t('api.status.notSet');
         SUBS.forEach((name) => setBadge(byId(`api-sub-${name}-status`), subComplete(name)));
+        renderOcr();
 
         const address = byId('bailian-address');
         if (address) address.textContent = international() ? 'dashscope-intl.aliyuncs.com' : 'dashscope.aliyuncs.com';
@@ -210,30 +230,58 @@
         }
     }
 
+    function renderOcr() {
+        const local = ocrProvider() === 'local';
+        const bailian = mode === 'bailian';
+        const plan = effective();
+        const visibility = {
+            'spatial-ocr-cloud-fields': local,
+            'spatial-ocr-local-hint': !local,
+            'fg-bailian-ocr-model': !bailian,
+            'fg-custom-ocr-model': bailian,
+            'bailian-ocr-key-hint': !bailian,
+        };
+        Object.entries(visibility).forEach(([id, hidden]) => {
+            const el = byId(id);
+            if (el) el.hidden = hidden;
+        });
+        const summary = byId('api-sub-ocr-summary');
+        const test = byId('ocr-test-btn');
+        const complete = Boolean(plan.ocr.baseUrl && plan.ocr.model && (plan.ocr.key || (bailian && plan.dashscopeKey)));
+        if (summary) summary.textContent = local ? t('api.ocrLocal') : plan.ocr.model || t('api.status.notSet');
+        if (test) test.disabled = local || !complete;
+        setBadge(byId('api-sub-ocr-status'), local || complete);
+    }
+
     function render(animate) {
+        loadOcrKey();
         document.querySelectorAll('#api-mode-switch .api-mode-btn').forEach((btn) => {
             const active = btn.dataset.apiMode === mode;
             btn.classList.toggle('active', active);
             btn.setAttribute('aria-checked', active ? 'true' : 'false');
         });
-        showPanel(byId('api-panel-bailian'), mode === 'bailian', animate);
-        showPanel(byId('api-panel-custom'), mode === 'custom', animate);
+        syncAsrPanels(animate);
         const hiddenMode = byId('api-mode');
         if (hiddenMode) hiddenMode.value = mode;
         placeIndicator(animate);
         summarize();
     }
 
-    // 隐藏的 asr-backend 下拉框跟着模式走（别处还在读它）
-    function syncBackendSelect(dispatch) {
-        const select = byId('asr-backend');
-        const backend = usesBailianAsr() ? 'qwen_audio3' : 'custom_stt';
-        if (!select || select.value === 'local' || select.value === backend) return;
-        select.value = backend;
-        if (dispatch) select.dispatchEvent(new Event('change', { bubbles: true }));
+    function syncAsrPanels(animate = false) {
+        const plan = effective();
+        const models = [plan.asrBackend, val('others-asr-backend') || plan.asrBackend];
+        const needsCustom = models.some(model => model === 'custom_stt' || model === 'custom_audio');
+        const needsBailian = !plan.asrRealtime && models.some(model => ['qwen', 'qwen_audio3', 'dashscope'].includes(model));
+        showPanel(byId('api-panel-bailian'), mode === 'bailian' || needsBailian, animate);
+        showPanel(byId('api-panel-custom'), mode === 'custom' || needsCustom, animate);
+        for (const section of byId('api-panel-custom')?.querySelectorAll('[data-api-sub]') || []) {
+            section.hidden = mode !== 'custom' && section.dataset.apiSub !== 'asr';
+        }
+        window.updateAsrOptionsForInternational?.(plan.international);
     }
 
     function afterChange() {
+        syncAsrPanels();
         if (typeof window.updateDashscopeKeyFieldState === 'function') window.updateDashscopeKeyFieldState();
         if (typeof window.onSettingChange === 'function') window.onSettingChange();
     }
@@ -243,7 +291,6 @@
         const changed = value !== mode;
         mode = value;
         try { localStorage.setItem(MODE_KEY, mode); } catch (e) { /* ignore */ }
-        syncBackendSelect(false);
         render(options.animate !== false && changed);
         if (changed && options.user) {
             if (mode === 'custom') collapseSubsByCompleteness();
@@ -310,20 +357,20 @@
     }
 
     /** 启动前检查：返回第一个缺的输入框 id 和提示，不缺返回 null */
-    function missingFor(modes, translationNeeded) {
-        const needsAsr = modes.includes('self') || modes.includes('others');
-        const needsLlm = translationNeeded;
-        const needsOcr = modes.includes('screen');
-        if (mode === 'bailian') {
-            if ((needsAsr || needsLlm || needsOcr) && !val('dashscope-api-key')) {
-                return { id: 'dashscope-api-key', message: t('api.msg.needBailianKey') };
-            }
-            return null;
+    function missingFor(translationNeeded, asrModels = []) {
+        const needsLlm = translationNeeded && val('translation-api-type') !== 'local_llm';
+        const plan = effective();
+        const needsDashscope = asrModels.some(model => ['qwen', 'qwen_audio3', 'dashscope'].includes(model));
+        const dashscopeInput = needsDashscope && plan.asrRealtime ? 'custom-api-key' : 'dashscope-api-key';
+        if ((needsDashscope && !plan.asrDashscopeKey)
+            || (mode === 'bailian' && needsLlm && !val('dashscope-api-key'))) {
+            return { id: dashscopeInput, message: t('api.msg.needBailianKey') };
         }
         const groups = [];
-        if (needsAsr) groups.push(['api.sub.asr', [['custom-api-base-url', 'label.customApiBaseUrl'], ['custom-api-key', 'label.customApiKey'], ['custom-api-model', 'label.customApiModel']]]);
-        if (needsLlm) groups.push(['api.sub.llm', [['llm-base-url', 'label.llmBaseUrl'], ['llm-api-key', 'label.llmKey'], ['llm-model', 'label.llmModel']]]);
-        if (needsOcr) groups.push(['api.sub.ocr', [['screen-ocr-base-url', 'label.screenOcrBaseUrl'], ['screen-ocr-api-key', 'label.screenOcrKey'], ['screen-ocr-model', 'label.screenOcrModel']]]);
+        if (asrModels.some(model => model === 'custom_stt' || model === 'custom_audio')) {
+            groups.push(['api.sub.asr', [['custom-api-base-url', 'label.customApiBaseUrl'], ['custom-api-key', 'label.customApiKey'], ['custom-api-model', 'label.customApiModel']]]);
+        }
+        if (needsLlm && mode === 'custom') groups.push(['api.sub.llm', [['llm-base-url', 'label.llmBaseUrl'], ['llm-api-key', 'label.llmKey'], ['llm-model', 'label.llmModel']]]);
         for (const [part, fields] of groups) {
             for (const [id, key] of fields) {
                 if (!val(id)) return { id, message: t('api.msg.needField', { part: t(part), field: t(key) }) };
@@ -362,7 +409,7 @@
         const backend = val('asr-backend');
         const customAsr = legacyProvider === 'openai' || backend === 'custom_stt' || backend === 'custom_audio';
         if (isDashscopeUrl(val('llm-base-url')) && val('llm-model')) setInput('bailian-llm-model', val('llm-model'));
-        if (isDashscopeUrl(val('screen-ocr-base-url')) && val('screen-ocr-model')) setInput('bailian-ocr-model', val('screen-ocr-model'));
+        if (isDashscopeUrl(val('screen-ocr-base-url'))) setInput('bailian-ocr-model', val('screen-ocr-model'));
         return customAsr ? 'custom' : 'bailian';
     }
 
@@ -370,7 +417,6 @@
     function restore(api) {
         if (api && typeof api === 'object' && (api.mode === 'bailian' || api.mode === 'custom')) {
             setInput('bailian-llm-model', api.bailian_llm_model);
-            setInput('bailian-ocr-model', api.bailian_ocr_model);
             if (upgradeOldDefaultModels()) pendingModelUpgrade = true;
             mode = api.mode;
             // 1.1.2 测试版里兼容模式能选「百炼实时识别」；去掉之后，用着它又没填自定义识别接口的，换到百炼模式免得识别用不了
@@ -384,8 +430,8 @@
             const guess = inferFromLegacy();
             mode = stored === 'custom' || stored === 'bailian' ? stored : guess;
         }
+        setInput('bailian-ocr-model', api?.bailian_ocr_model);
         try { localStorage.setItem(MODE_KEY, mode); } catch (e) { /* ignore */ }
-        syncBackendSelect(false);
         render(false);
     }
 
@@ -394,7 +440,6 @@
         const hiddenMode = val('api-mode');
         if (hiddenMode === 'bailian' || hiddenMode === 'custom') mode = hiddenMode;
         try { localStorage.setItem(MODE_KEY, mode); } catch (e) { /* ignore */ }
-        syncBackendSelect(false);
         render(true);
     }
 
@@ -412,7 +457,7 @@
                 checked: { 'use-international-endpoint': byId('use-international-endpoint')?.checked ?? false },
             };
         }
-        const ids = ['llm-base-url', 'llm-model', 'openai-compat-extra-body-json', 'screen-ocr-base-url', 'screen-ocr-model'];
+        const ids = ['llm-base-url', 'llm-model', 'openai-compat-extra-body-json'];
         const values = {};
         ids.forEach((id) => { values[id] = byId(id)?.value ?? ''; });
         return { kind: 'custom', values, checked: {} };
@@ -423,35 +468,45 @@
             if (snap.kind === 'custom') {
                 const llmBase = config?.translation?.llm_base_url;
                 if (isDashscopeUrl(llmBase)) setInput('bailian-llm-model', config.translation.llm_model);
-                const ocr = config?.screen_translation;
-                if (ocr && isDashscopeUrl(ocr.ocr_base_url)) setInput('bailian-ocr-model', ocr.ocr_model);
             }
             Object.entries(snap.values || {}).forEach(([id, value]) => { const el = byId(id); if (el) el.value = value; });
             Object.entries(snap.checked || {}).forEach(([id, value]) => { const el = byId(id); if (el) el.checked = value; });
         }
-        syncBackendSelect(false);
+        const ocr = config?.spatial;
+        if (ocr && (config.api?.mode === mode || !config.api?.mode)) {
+            if (mode === 'bailian' && isDashscopeUrl(ocr.ocr_base_url)) {
+                setInput('bailian-ocr-model', ocr.ocr_model);
+            } else if (mode === 'custom') {
+                for (const [id, value] of [['screen-ocr-base-url', ocr.ocr_base_url], ['screen-ocr-model', ocr.ocr_model]]) {
+                    const input = byId(id);
+                    if (input && typeof value === 'string') input.value = value;
+                }
+            }
+        }
         render(false);
     }
 
     function resetBailianModels() {
         byId('qwen-audio3-model').value = DEFAULT_MODELS.asr;
         byId('bailian-llm-model').value = DEFAULT_MODELS.llm;
-        byId('bailian-ocr-model').value = DEFAULT_MODELS.ocr;
+        if (byId('bailian-ocr-model')) byId('bailian-ocr-model').value = DEFAULT_MODELS.ocr;
         summarize();
         afterChange();
         if (typeof window.showMessage === 'function') window.showMessage(t('api.msg.modelsReset'), 'success');
     }
 
     /**
-     * 「测试连通性」：asr 发半秒静音到 /audio/transcriptions，llm 发一句 ping，ocr 发一张写着字的小图（显示模型认出的字）。
-     * 语音识别只在兼容模式里有按钮；翻译、图像识别按当前模式实际用的地址和 Key 测。
+     * 「测试连通性」：asr 发半秒静音到 /audio/transcriptions，llm 发一句 ping。
+     * 语音识别只在兼容模式里有按钮；翻译按当前模式实际用的地址和 Key 测。
      */
     async function testApi(kind) {
         const out = byId(kind === 'asr' ? 'custom-api-test-result' : `${kind}-test-result`);
         const plan = effective();
         const target = kind === 'asr'
             ? { baseUrl: val('custom-api-base-url'), key: val('custom-api-key'), model: val('custom-api-model') }
-            : (kind === 'ocr' ? { ...plan.ocr, key: plan.ocr.key || plan.dashscopeKey } : plan.llm);
+            : kind === 'ocr' ? plan.ocr : plan.llm;
+        const body = { kind, base_url: target.baseUrl, api_key: target.key, model: target.model };
+        if (kind === 'ocr') Object.assign(body, { mode: plan.mode, dashscope_key: plan.dashscopeKey });
         if (out) {
             out.style.removeProperty('color');
             out.className = out.className.replace(/\s?api-test-(ok|fail)/g, '');
@@ -461,27 +516,30 @@
             const resp = await fetch('/api/custom-api/test', {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({ kind, base_url: target.baseUrl, api_key: target.key, model: target.model }),
+                body: JSON.stringify(body),
             });
             const data = await resp.json();
             if (!out) return;
-            if (data.success && kind === 'ocr') {
-                const recognized = data.reply && data.expected
-                    && data.reply.toUpperCase().replace(/\s+/g, '').includes(data.expected.replace(/\s+/g, ''));
-                out.classList.add(recognized ? 'api-test-ok' : 'api-test-fail');
-                out.textContent = data.reply
-                    ? `${recognized ? '✓' : '✗'} ${t('api.msg.ocrReply', { text: data.reply, expected: data.expected })}`
-                    : `✗ ${t('api.msg.ocrNoText')}`;
-            } else if (data.success) {
+            if (data.success) {
                 out.classList.add('api-test-ok');
                 out.textContent = `✓ ${data.status_code || 200} OK` + (data.realtime ? ` · ${t('api.msg.asrRealtime')}` : '');
+                if (kind === 'ocr') {
+                    out.textContent += ' · ' + (data.has_boxes
+                        ? t('api.ocrProbeBoxes', { count: data.box_count }) : t('api.ocrProbeNoBoxes'));
+                }
             } else {
                 out.classList.add('api-test-fail');
                 const code = data.status_code ? `HTTP ${data.status_code}` : '';
-                out.textContent = `✗ ${code} ${(data.message || data.snippet || '').slice(0, 120)}`;
+                const message = kind === 'ocr'
+                    ? t(data.error_code === 'ocr_probe_mismatch' ? 'api.ocrProbeMismatch' : 'api.ocrProbeFailed')
+                    : (data.message || data.snippet || '').slice(0, 120);
+                out.textContent = `✗ ${code} ${message}`;
             }
         } catch (err) {
-            if (out) { out.classList.add('api-test-fail'); out.textContent = `✗ ${err.message || err}`; }
+            if (out) {
+                out.classList.add('api-test-fail');
+                out.textContent = `✗ ${kind === 'ocr' ? t('api.ocrProbeFailed') : (err.message || err)}`;
+            }
         }
     }
 
@@ -499,8 +557,17 @@
     // 填的时候更新右边的「已填写 / 未填写」
     byId('api-keys')?.addEventListener('input', () => { if (ready) summarize(); });
     byId('api-keys')?.addEventListener('change', () => { if (ready) summarize(); });
-    ['bailian-llm-model', 'bailian-ocr-model'].forEach((id) => {
+    ['bailian-llm-model', 'bailian-ocr-model', 'screen-ocr-base-url', 'screen-ocr-model'].forEach((id) => {
         byId(id)?.addEventListener('change', () => afterChange());
+    });
+    byId('screen-ocr-api-key')?.addEventListener('input', (event) => {
+        localStorage.setItem(ocrKeyStorage(), event.target.value.trim());
+        renderOcr();
+        afterChange();
+    });
+    byId('spatial-ocr-provider')?.addEventListener('change', (event) => {
+        renderOcr();
+        window.onSpatialOcrProviderChange?.(event.target.value);
     });
     window.addEventListener('resize', () => placeIndicator(false));
     document.addEventListener('i18n:languageChanged', () => { render(false); });
@@ -521,6 +588,9 @@
         getMode: () => mode,
         setMode,
         effective,
+        ocrProvider,
+        ocrKeyUpdate,
+        renderOcr,
         usesBailianAsr,
         compatRealtimeAsr,
         keysFilled,
@@ -531,6 +601,7 @@
         serialize,
         restore,
         syncFromForm,
+        syncAsrPanels,
         snapshotCustomFields,
         absorbServerConfig,
         onConfigReady,

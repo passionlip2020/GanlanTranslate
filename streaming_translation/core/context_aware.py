@@ -19,11 +19,13 @@ class TranslationHistoryEntry:
         translated_text: str,
         target_language: str,
         speaker: Literal["me", "others"] = "me",
+        utterance_id: Optional[str] = None,
     ):
         self.source_text = source_text
         self.translated_text = translated_text
         self.target_language = target_language
         self.speaker = speaker
+        self.utterance_id = utterance_id
 
 
 class ContextAwareTranslator:
@@ -57,13 +59,16 @@ class ContextAwareTranslator:
         with self._lock:
             return list(reversed(list(self._contexts)))
 
-    def _previous_caption(self, count: Optional[int] = None) -> str:
+    def _previous_caption(self, count: Optional[int] = None, exclude_utterance_id: Optional[str] = None) -> str:
         if count is None:
             count = len(self._contexts)
         if count <= 0:
             return ""
         with self._lock:
-            entries = self.display_contexts[:count]
+            entries = [
+                entry for entry in self.display_contexts
+                if exclude_utterance_id is None or entry.utterance_id != exclude_utterance_id
+            ][:count]
             if not entries:
                 return ""
             parts = []
@@ -80,13 +85,16 @@ class ContextAwareTranslator:
                 prefix += " "
             return prefix
 
-    def _previous_context_pairs(self, count: Optional[int] = None) -> list:
+    def _previous_context_pairs(self, count: Optional[int] = None, exclude_utterance_id: Optional[str] = None) -> list:
         if count is None:
             count = len(self._contexts)
         if count <= 0:
             return []
         with self._lock:
-            entries = self.display_contexts[:count]
+            entries = [
+                entry for entry in self.display_contexts
+                if exclude_utterance_id is None or entry.utterance_id != exclude_utterance_id
+            ][:count]
             pairs = []
             for e in entries:
                 speaker_prefix = "[Me] " if e.speaker == "me" else "[Others] "
@@ -119,21 +127,31 @@ class ContextAwareTranslator:
         translated_text: str,
         target_language: Optional[str] = None,
         speaker: Literal["me", "others"] = "me",
+        *,
+        utterance_id: Optional[str] = None,
+        replace: bool = False,
     ) -> None:
         src = (source_text or "").strip()
         tgt = (translated_text or "").strip()
         if not src or not tgt or tgt.startswith("[ERROR]"):
             return
         lang = target_language if target_language is not None else self.target_language
+        entry = TranslationHistoryEntry(src, tgt, lang, speaker, utterance_id)
         with self._lock:
-            self._contexts.append(
-                TranslationHistoryEntry(
-                    source_text=src,
-                    translated_text=tgt,
-                    target_language=lang,
-                    speaker=speaker,
-                )
-            )
+            if utterance_id is not None:
+                for index, previous in enumerate(self._contexts):
+                    if previous.utterance_id == utterance_id:
+                        self._contexts[index] = entry
+                        return
+            # A revision of an entry that has aged out must keep its old position
+            # outside the context window.
+            if not replace:
+                self._contexts.append(entry)
+
+    def close(self):
+        close = getattr(self.api, "close_sync", None) or getattr(self.api, "close", None)
+        if callable(close):
+            return close()
 
     def translate(
         self,
@@ -142,6 +160,7 @@ class ContextAwareTranslator:
         target_language: Optional[str] = None,
         context_prefix: str = "",
         record_history: bool = True,
+        exclude_utterance_id: Optional[str] = None,
         **kwargs,
     ) -> str:
         if not text or not text.strip():
@@ -155,12 +174,14 @@ class ContextAwareTranslator:
                 translated = self._translate_native(
                     text, source_language, actual_target, context_prefix,
                     include_history=include_history,
+                    exclude_utterance_id=exclude_utterance_id,
                     **kwargs,
                 )
             else:
                 translated = self._translate_marker(
                     text, source_language, actual_target,
                     include_history=include_history,
+                    exclude_utterance_id=exclude_utterance_id,
                     **kwargs,
                 )
 
@@ -196,6 +217,7 @@ class ContextAwareTranslator:
             hints = self.terminology_manager.get_terminology_hints(text.strip(), target_language)
 
         include_history = bool(kwargs.pop("include_history", True))
+        exclude_utterance_id = kwargs.pop("exclude_utterance_id", None)
         use_pairs = include_history and self.context_aware and len(self._contexts) > 0
 
         if self.context_aware and (use_pairs or context_prefix or hints):
@@ -207,7 +229,7 @@ class ContextAwareTranslator:
                 context_parts.append(hints.strip())
 
             ctx = "\n\n".join(part for part in context_parts if part) or None
-            pairs = self._previous_context_pairs() if use_pairs else None
+            pairs = self._previous_context_pairs(exclude_utterance_id=exclude_utterance_id) if use_pairs else None
             return self.translation_api.translate(
                 text,
                 source_language=source_language,
@@ -240,8 +262,9 @@ class ContextAwareTranslator:
         **kwargs,
     ) -> str:
         include_history = bool(kwargs.pop("include_history", True))
+        exclude_utterance_id = kwargs.pop("exclude_utterance_id", None)
         prev = (
-            self._previous_caption()
+            self._previous_caption(exclude_utterance_id=exclude_utterance_id)
             if include_history and self.context_aware and len(self._contexts) > 0
             else ""
         )
@@ -304,6 +327,7 @@ class ContextAwareTranslator:
                     "translated": e.translated_text,
                     "language": e.target_language,
                     "speaker": e.speaker,
+                    **({"utterance_id": e.utterance_id} if e.utterance_id is not None else {}),
                 }
                 for e in self.display_contexts
             ]

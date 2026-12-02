@@ -1,10 +1,8 @@
 """甘岚翻译 VR 附属程序（SteamVR overlay）。
 
 - 第一次运行时把自己注册进 SteamVR 并开启自动启动，之后 SteamVR 一启动就会拉起它。
-- 两个手腕各挂一张卡片（跟着左右手柄），显示 自我 / 他人 / 屏幕 的译文。卡片只显示、不能点（见 _create_overlays）。
-- SteamVR 菜单里有一页「甘岚翻译」：启停模式、改译文语言、翻页、手腕设置、翻译画面、界面语言。
-  （桌面 / VR 只在主程序网页里切，附属程序本来就是给 VR 用的。）
-- 数据由主程序（ui/app.py + vr_bridge.py）在 VR 模式下推过来；操作走主程序的 HTTP 接口。
+- 统一悬浮窗显示他人和自我字幕，可挂在任一手腕或固定在空间。它自行处理手柄射线。
+- 设置在统一悬浮窗内；字幕由主程序通过 UDP 推送，设置操作走 HTTP 接口。
 
 运行：.venv\\Scripts\\pythonw.exe vr_overlay\\main.py [--manual]
   --manual：手动启动。SteamVR 没开时等它开，不会自己去拉起 SteamVR。
@@ -18,7 +16,6 @@ import ctypes
 import hashlib
 import json
 import logging
-import math
 import os
 import subprocess
 import sys
@@ -30,8 +27,6 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 if FROZEN:
     # 打包版：_internal 里不放可写文件，放到 exe 旁边
     DATA_DIR = os.path.join(os.path.dirname(sys.executable), 'vr_overlay')
-    os.makedirs(DATA_DIR, exist_ok=True)
-    os.chdir(os.path.dirname(sys.executable))
 else:
     DATA_DIR = HERE
     if ROOT not in sys.path:
@@ -42,19 +37,21 @@ import numpy as np  # noqa: E402
 import openvr  # noqa: E402
 
 from vr_overlay import d3d_texture, render  # noqa: E402
-from vr_overlay.link import AlreadyRunning, MainLink  # noqa: E402
+from vr_overlay.keyboard_overlay import KeyboardOverlay  # noqa: E402
+from vr_overlay.link import AlreadyRunning, MainLink, spatial_ocr_provider  # noqa: E402
 from vr_overlay.settings import Settings  # noqa: E402
+from vr_overlay.spatial_capture import SpatialCapture  # noqa: E402
+from vr_overlay.spatial_input import MANIFEST as ACTION_MANIFEST, InputFrame, SteamVRInput, tracked_frame  # noqa: E402
+from vr_overlay.spatial_overlay import SpatialOverlayController, arbitrate_world  # noqa: E402
+from vr_overlay.unified_overlay import UnifiedOverlay, axis_rotation  # noqa: E402
 
 APP_KEY = 'ganlan.vroverlay'
 MANIFEST_PATH = os.path.join(DATA_DIR, 'ganlan_vr.vrmanifest')
-THUMB_PATH = os.path.join(DATA_DIR, 'thumbnail.png')
-# 附属程序图标（岚给的绿色小人，2026-10-11）：SteamVR 菜单页缩略图 + SteamVR 应用列表。打包时随 vr_overlay 一起带上。
 ICON_PATH = os.path.join(HERE, 'icon.png')
 LOG_PATH = os.path.join(DATA_DIR, 'overlay.log')
-FRAME_INTERVAL = 1 / 30
-SCROLL_RESET_SECONDS = 30    # 菜单页里翻过页，多久没再点就回到最新
+FRAME_INTERVAL = 1 / 60
 OTHERS_HISTORY_MAX = 40      # 附属程序自己攒的他人历史条数（主程序每次只推最近几条）
-DASH_WIDTH_M = 2.6
+SELF_HISTORY_MAX = 30
 
 log = logging.getLogger('vr_overlay')
 
@@ -97,7 +94,9 @@ def write_manifest() -> None:
             'launch_type': 'binary',
             'binary_path_windows': sys.executable if FROZEN else pythonw_path(),
             'arguments': '' if FROZEN else f'"{os.path.abspath(__file__)}"',
+            # SteamVR uses this manifest flag for startup overlay apps.
             'is_dashboard_overlay': True,
+            'action_manifest_path': str(ACTION_MANIFEST),
             'image_path': ICON_PATH,
             'strings': {
                 'en_us': {'name': 'Ganlan Translate VR', 'description': 'Wrist subtitles and settings for Ganlan Translate'},
@@ -151,32 +150,6 @@ def register_with_steamvr() -> None:
         pass
 
 
-def to_hmd34(matrix: np.ndarray) -> openvr.HmdMatrix34_t:
-    out = openvr.HmdMatrix34_t()
-    for r in range(3):
-        for c in range(4):
-            out.m[r][c] = float(matrix[r, c])
-    return out
-
-
-def from_hmd34(m) -> np.ndarray:
-    out = np.eye(4)
-    for r in range(3):
-        for c in range(4):
-            out[r, c] = m.m[r][c]
-    return out
-
-
-def _rotation(axis: str, degrees: float) -> np.ndarray:
-    a = math.radians(degrees)
-    c, s = math.cos(a), math.sin(a)
-    if axis == 'x':
-        return np.array([[1, 0, 0], [0, c, -s], [0, s, c]])
-    if axis == 'y':
-        return np.array([[c, 0, s], [0, 1, 0], [-s, 0, c]])
-    return np.array([[c, -s, 0], [s, c, 0], [0, 0, 1]])
-
-
 def wrist_transform(side: str, s: Settings) -> np.ndarray:
     """手柄坐标系里手表的位置。
 
@@ -184,24 +157,26 @@ def wrist_transform(side: str, s: Settings) -> np.ndarray:
     正常握持时左手背朝 -X，右手背朝 +X。卡片法线朝手背，文字的「右」：
     左手指向手指（-Z），右手指向手肘（+Z）——这样手心朝下抬腕看时，文字正着读。
 
-    角度（菜单页「调整位置和角度」）：
+    角度（姿态与语言设置）：
     - wrist_roll：绕手臂（手柄 Z 轴）转，位置也跟着绕手臂转。
     - wrist_pitch / wrist_yaw / wrist_spin：卡片绕自己的横轴 / 竖轴 / 法线转，位置不动。
     两只手用同一组数，左手的 roll / yaw / spin 取反，效果左右镜像对称（pitch 本来就对称）。
+    wrist_offset_x/y/z 使用旋转后的卡片坐标，两只手都是向阅读者的右方 / 上方 / 眼睛移动。
     """
     sign = -1.0 if side == 'left' else 1.0
     normal = np.array([sign, 0.0, 0.0])
     right = np.array([0.0, 0.0, -1.0 if side == 'left' else 1.0])
     up = np.cross(normal, right)
     rot = np.column_stack([right, up, normal])
-    rz = _rotation('z', float(s.get('wrist_roll')) * -sign)
+    rz = axis_rotation('z', s.get('wrist_roll') * -sign)
     # 卡片自己的坐标：x 右、y 上、z 法线（朝眼睛）
-    local = (_rotation('y', float(s.get('wrist_yaw')) * -sign)
-             @ _rotation('x', float(s.get('wrist_pitch')))
-             @ _rotation('z', float(s.get('wrist_spin')) * -sign))
+    local = (axis_rotation('y', s.get('wrist_yaw') * -sign)
+             @ axis_rotation('x', s.get('wrist_pitch'))
+             @ axis_rotation('z', s.get('wrist_spin') * -sign))
     rot = rz @ rot @ local
     pos = np.array([sign * float(s.get('wrist_out')), float(s.get('wrist_up')), float(s.get('wrist_along'))])
-    pos = rz @ pos
+    offset = np.array([s.get(key) for key in ('wrist_offset_x', 'wrist_offset_y', 'wrist_offset_z')])
+    pos = rz @ pos + rot @ offset
     m = np.eye(4)
     m[:3, :3] = rot
     m[:3, 3] = pos
@@ -216,37 +191,38 @@ class OverlayApp:
         self.settings = settings
         self.overlay = openvr.VROverlay()
         self.system = openvr.VRSystem()
-        self.wrists = {}
-        self.wrist_device = {'left': None, 'right': None}
-        self.wrist_alpha = {'left': 0.0, 'right': 0.0}
-        self.wrist_target = {'left': 0.0, 'right': 0.0}   # 抬腕判断出来的目标透明度
-        self.wrist_rendered = {'left': None, 'right': None}
-        self.wrist_pose_version = -1
-        self.dash = None
-        self.dash_hits = []
-        self.dash_hover = None
-        self.dash_menu = None      # 正在展开的下拉菜单：('lang', mode) / ('ui_lang',)
-        self.dash_page = 'main'    # 菜单页右边：'main' = 手腕显示 + 画面翻译；'wrist' = 调整位置和角度
-        self.adjust_group = 0      # 调整页翻到第几组（位置 / 角度 / 显示）
-        self.dash_rendered = None
-        self.dash_visible = False
         self.poses = (openvr.TrackedDevicePose_t * openvr.k_unMaxTrackedDeviceCount)()
-        self._last_device_check = 0.0
-        self._last_wrist_render = 0.0
         self._uploaded = {}          # overlay -> 上次成功交给 SteamVR 的画面摘要
         self._upload_retry_at = {}   # overlay -> 失败后什么时候再试
         self._last_upload_warn = 0.0
         self._last_loop_error = 0.0
-        # 翻页按模式记（菜单页里每个模式自己的 ▲ ▼），哪只手腕显示这个模式就翻哪只：
-        # 他人往旧翻了几条 / 屏幕往下翻了几段
-        self.scroll = {'others': 0, 'screen': 0}
-        self._last_page = {'others': 0.0, 'screen': 0.0}
-        self._screen_signature = None
         self.others_history = []          # 他人历史（按 ts 合并主程序推来的最近几条）
+        self.self_history: list[dict] = []
         self._history_version = -1
         self._vr_textures = {}       # overlay -> openvr.Texture_t（指向 self._d3d 里的贴图）
         self._d3d = self._init_d3d()
-        self._create_overlays()
+        self.unified = UnifiedOverlay(
+            settings, self.overlay, self._upload, wrist_transform, self.on_action,
+            prefix=APP_KEY, hover_texture=lambda: self._d3d is not None,
+        )
+        self.keyboard = KeyboardOverlay(
+            settings, self.overlay, self._upload, self.link, prefix=APP_KEY,
+            pulse=self._pulse, hover_texture=lambda: self._d3d is not None,
+        )
+        self.inputs = None
+        self.spatial = None
+        try:
+            self.inputs = SteamVRInput(self.system, openvr.VRInput())
+            self.spatial = SpatialOverlayController(
+                settings, self.inputs, SpatialCapture(self.system, openvr.VRCompositor()), self.overlay,
+                link.spatial_translate, key_prefix=f'{APP_KEY}.spatial', upload=self._upload,
+            )
+        except openvr.OpenVRError:
+            log.exception('空间截图翻译初始化失败')
+
+    def _pulse(self, side, double=False, light=False):
+        if self.inputs:
+            self.inputs.pulse(side, double=double, light=light)
 
     def _init_d3d(self):
         """建 D3D11 贴图（见 d3d_texture），失败就退回 SetOverlayRaw。"""
@@ -262,44 +238,13 @@ class OverlayApp:
         log.info('贴图方式：D3D11，显卡 %s（%s）', adapter, d3d.adapter_name)
         return d3d
 
-    def _create_overlays(self) -> None:
-        ov = self.overlay
-        for side in ('left', 'right'):
-            handle = ov.createOverlay(f'{APP_KEY}.wrist.{side}', f'甘岚翻译 {side}')
-            ov.setOverlayWidthInMeters(handle, float(self.settings.get('wrist_width')))
-            ov.setOverlayAlpha(handle, 0.0)
-            ov.setOverlaySortOrder(handle, 10)
-            # 手腕卡片不接收输入。2.5.2 起卡片上有激光按钮，开了 MakeOverlaysInteractiveIfVisible：
-            # 卡片一露出来 SteamVR 就把手柄输入从 VRChat 拿走给激光用，VRChat 就进 AFK
-            # （2026-10-11 岚：手翻过来就 AFK）。所以翻页、识别都只放在菜单页里。
-            ov.setOverlayInputMethod(handle, openvr.VROverlayInputMethod_None)
-            ov.setOverlayFlag(handle, openvr.VROverlayFlags_MakeOverlaysInteractiveIfVisible, False)
-            self.wrists[side] = handle
-        main_handle, thumb = ov.createDashboardOverlay(f'{APP_KEY}.dashboard', '甘岚翻译')
-        self.dash = main_handle
-        ov.setOverlayWidthInMeters(main_handle, DASH_WIDTH_M)
-        ov.setOverlayInputMethod(main_handle, openvr.VROverlayInputMethod_Mouse)
-        scale = openvr.HmdVector2_t()
-        scale.v[0], scale.v[1] = render.DASH_W, render.DASH_H
-        ov.setOverlayMouseScale(main_handle, scale)
-        try:
-            if os.path.exists(ICON_PATH):
-                ov.setOverlayFromFile(thumb, ICON_PATH)
-            else:
-                if not os.path.exists(THUMB_PATH):
-                    render.render_thumbnail(THUMB_PATH)
-                ov.setOverlayFromFile(thumb, THUMB_PATH)
-        except Exception as exc:
-            log.warning('缩略图设置失败: %s', exc)
-
     # ---------- 贴图 ----------
 
     def _upload(self, handle, img) -> bool:
         """把画面交给 SteamVR，返回 True 表示 SteamVR 那边已经是这张。
 
         优先用 D3D11 贴图 + SetOverlayTexture（d3d_texture.py）。退回 SetOverlayRaw 时要注意：
-        - 它每次都让 SteamVR 新建一张贴图，换图时会空一帧。2026-10-11 真机上内存块问题修好后，
-          菜单页（1280×800）在激光扫过按钮、重画高亮时还是闪。
+        - 它每次都让 SteamVR 新建一张贴图，换图时会空一帧。
         - 每次都占一块共享内存，SteamVR 取走才释放，最多 200 块（真机日志：「Refusing to create memory
           block because 201 blocks are already outstanding」）。所以内容没变就不传；隐藏的手腕卡片不传
           （SteamVR 不取，内存块一直占着）。
@@ -330,8 +275,14 @@ class OverlayApp:
                 self._close_d3d()
                 # 其他 overlay 也要用 Raw 重画重传
                 self._uploaded.clear()
-                self.dash_rendered = None
-                self.wrist_rendered = {'left': None, 'right': None}
+                surfaces = [self.unified.content, self.unified.cursor]
+                keyboard = getattr(self, 'keyboard', None)
+                if keyboard is not None:
+                    surfaces += [keyboard.surface, *keyboard.cursors.values()]
+                if self.spatial is not None:
+                    surfaces.extend(self.spatial.surfaces)
+                for surface in surfaces:
+                    surface.invalidate_texture()
             else:
                 self._uploaded[handle] = digest
                 return True
@@ -361,32 +312,12 @@ class OverlayApp:
     def _link_state(self) -> dict:
         return {
             'connected': self.link.connected,
-            'display_mode': self.link.display_mode,
             'busy': set(self.link.busy),
             'toast': self.link.current_toast(),
         }
 
-    def render_dashboard(self, force=False) -> None:
-        # 退回 SetOverlayRaw 时每次换图都会闪，激光扫过按钮就不画高亮了，只在点击、内容变化时重画
-        hover = self.dash_hover if self._d3d is not None else None
-        key = (self.link.version, self.settings.version, hover, self.dash_menu, self.link.connected,
-               self.link.display_mode, bool(self.link.current_toast()), tuple(sorted(self.scroll.items())),
-               len(self.others_history), self.dash_page, self.adjust_group)
-        if not force and key == self.dash_rendered:
-            return
-        # 带上攒下来的他人历史，菜单页的翻页位置（第几条 / 共几条）才和手腕卡片一致
-        payload = self._wrist_payload(self.link.snapshot())
-        self._clamp_scroll(payload)
-        data = dict(self.settings.data)
-        data['ui_language'] = self.ui_language(payload)
-        img, self.dash_hits = render.render_dashboard(payload, self._link_state(), data, hover=hover,
-                                                      open_menu=self.dash_menu, scroll=dict(self.scroll),
-                                                      page=self.dash_page, adjust_group=self.adjust_group)
-        if self._upload(self.dash, img):
-            self.dash_rendered = key
-
     def ui_language(self, payload: dict) -> str:
-        """VR 菜单里选过就用选的；没选过跟主程序的界面语言，主程序没连上就用系统语言。"""
+        """VR 设置里选过就用选的；没选过跟主程序的界面语言，主程序没连上就用系统语言。"""
         chosen = self.settings.get('ui_language')
         if chosen:
             return chosen
@@ -395,157 +326,44 @@ class OverlayApp:
         import ui_locale
         return ui_locale.system_ui_language()
 
-    def render_wrists(self) -> None:
-        now = time.time()
-        if now - self._last_wrist_render < 0.1:
-            return
-        self._last_wrist_render = now
-        for mode, last in self._last_page.items():
-            if self.scroll[mode] and now - last > SCROLL_RESET_SECONDS:
-                self.scroll[mode] = 0
-        payload = self.link.snapshot()
-        connected = self.link.connected
-        for side in self.wrists:
-            # 隐藏着的卡片不更新（见 _upload），要显示时 update_wrist_visibility 会先补画
-            if self.wrist_alpha[side] <= 0 and self.wrist_target[side] <= 0:
-                continue
-            self._render_wrist(side, payload, connected)
-
     def update_history(self) -> None:
-        """主程序每次只推最近几条他人字幕，这里按 ts 攒起来，才能往回翻。"""
+        """Cache recent Others and finalized Self subtitles for paging."""
         if self._history_version == self.link.version:
             return
         self._history_version = self.link.version
         snapshot = self.link.snapshot()
-        screen_items = (snapshot.get('screen') or {}).get('items') or []
-        signature = tuple(item.get('original', '') for item in screen_items)
-        if signature != self._screen_signature:
-            self._screen_signature = signature
-            self.scroll['screen'] = 0   # 新的一次画面翻译从第一段看起
+        own = snapshot.get('self') or {}
+        entry = {field: own.get(field) or '' for field in render.SELF_TRANSLATION_FIELDS}
+        if not own.get('ongoing') and any(entry.values()) and (
+                not self.self_history or entry != self.self_history[0]):
+            self.self_history.insert(0, entry)
+            del self.self_history[SELF_HISTORY_MAX:]
+            self.unified.pages['self'] = 0
         lines = (snapshot.get('others') or {}).get('lines') or []
         if not lines:
             return
         if any(not line.get('ts') for line in lines):
             return   # 旧版主程序不带 ts，就只用它推来的几条
         index = {line.get('ts'): i for i, line in enumerate(self.others_history)}
-        added = 0
         for line in lines:
             i = index.get(line.get('ts'))
             if i is None:
                 self.others_history.append(dict(line))
-                added += 1
             else:
                 self.others_history[i] = dict(line)
-        if added and self.scroll['others']:
-            self.scroll['others'] += added   # 往回翻着的时候来了新的，看的还是原来那几条
         self.others_history.sort(key=lambda line: line.get('ts') or 0)
         del self.others_history[:-OTHERS_HISTORY_MAX]
 
-    def _wrist_payload(self, payload: dict) -> dict:
-        if not self.others_history or not isinstance(payload.get('others'), dict):
-            return payload
+    def _spatial_ocr_provider(self, payload):
+        provider = spatial_ocr_provider(payload) or getattr(self.link, 'last_spatial_ocr_provider', None)
+        return provider if provider in ('local', 'cloud') else 'cloud'
+
+    def _subtitle_payload(self, payload: dict) -> dict:
         payload = dict(payload)
-        others = dict(payload['others'])
-        others['lines'] = list(self.others_history)
-        payload['others'] = others
+        payload['self'] = dict(payload.get('self') or {}, history=list(self.self_history))
+        if self.others_history and isinstance(payload.get('others'), dict):
+            payload['others'] = dict(payload['others'], lines=list(self.others_history))
         return payload
-
-    def _render_wrist(self, side: str, payload: dict, connected: bool) -> None:
-        content = self.settings.get(f'{side}_wrist')
-        if content == 'off':
-            return
-        payload = self._wrist_payload(payload)
-        ui_lang = self.ui_language(payload)
-        font_scale = float(self.settings.get('wrist_font_scale') or 1.0)
-        limit = render.wrist_scroll_limit(content, payload)
-        scroll = max(0, min(self.scroll.get(content, 0), limit))
-        key = (content, self.link.version, connected, ui_lang, font_scale, scroll, len(self.others_history))
-        if key == self.wrist_rendered[side]:
-            return
-        img = render.render_wrist(content, payload, connected, side, ui_lang, font_scale=font_scale,
-                                  scroll=scroll)
-        if self._upload(self.wrists[side], img):
-            self.wrist_rendered[side] = key
-
-    # ---------- 位置与显隐 ----------
-
-    def update_wrist_devices(self) -> None:
-        now = time.time()
-        if now - self._last_device_check < 1.0 and self.wrist_pose_version == self.settings.version:
-            return
-        self._last_device_check = now
-        roles = {'left': openvr.TrackedControllerRole_LeftHand, 'right': openvr.TrackedControllerRole_RightHand}
-        for side, handle in self.wrists.items():
-            index = self.system.getTrackedDeviceIndexForControllerRole(roles[side])
-            if index == openvr.k_unTrackedDeviceIndexInvalid:
-                index = None
-            if index != self.wrist_device[side] or self.wrist_pose_version != self.settings.version:
-                self.wrist_device[side] = index
-                self.overlay.setOverlayWidthInMeters(handle, float(self.settings.get('wrist_width')))
-                if index is not None:
-                    self.overlay.setOverlayTransformTrackedDeviceRelative(
-                        handle, index, to_hmd34(wrist_transform(side, self.settings)))
-        self.wrist_pose_version = self.settings.version
-
-    def update_wrist_visibility(self) -> None:
-        show_any = self.link.vr_mode   # 主程序没开或在桌面模式时手腕不显示
-        gaze_only = bool(self.settings.get('gaze_only'))
-        max_alpha = float(self.settings.get('wrist_alpha'))
-        need_poses = gaze_only and show_any
-        if need_poses:
-            self.system.getDeviceToAbsoluteTrackingPose(openvr.TrackingUniverseStanding, 0, self.poses)
-        hmd = self.poses[openvr.k_unTrackedDeviceIndex_Hmd]
-        for side, handle in self.wrists.items():
-            index = self.wrist_device[side]
-            target = 0.0
-            if show_any and index is not None and self.settings.get(f'{side}_wrist') != 'off':
-                if not gaze_only:
-                    target = max_alpha
-                else:
-                    pose = self.poses[index]
-                    if pose.bPoseIsValid and hmd.bPoseIsValid:
-                        world = from_hmd34(pose.mDeviceToAbsoluteTracking) @ wrist_transform(side, self.settings)
-                        center = world[:3, 3]
-                        normal = world[:3, 2]
-                        head = from_hmd34(hmd.mDeviceToAbsoluteTracking)[:3, 3]
-                        to_head = head - center
-                        dist = float(np.linalg.norm(to_head)) or 1.0
-                        facing = float(np.dot(normal, to_head / dist))
-                        # 卡片朝向眼睛（夹角 < ~55°）且离得不远才显示，边缘渐变
-                        k = min(1.0, max(0.0, (facing - 0.45) / 0.25))
-                        target = max_alpha * k if dist < 0.9 else 0.0
-            self.wrist_target[side] = target
-            current = self.wrist_alpha[side]
-            if target > 0 and current == 0:
-                # 隐藏期间没更新过画面，显示前先补一张最新的
-                self._render_wrist(side, self.link.snapshot(), self.link.connected)
-            new = current + (target - current) * 0.35
-            if abs(new - target) < 0.02:
-                new = target
-            if abs(new - current) > 0.005 or (new == 0.0) != (current == 0.0):
-                self.overlay.setOverlayAlpha(handle, new)
-                if new > 0 and current == 0:
-                    self.overlay.showOverlay(handle)
-                elif new == 0:
-                    self.overlay.hideOverlay(handle)
-                self.wrist_alpha[side] = new
-
-    # ---------- 翻页（菜单页） ----------
-
-    def _clamp_scroll(self, payload: dict) -> None:
-        for mode in self.scroll:
-            limit = render.wrist_scroll_limit(mode, payload)
-            self.scroll[mode] = max(0, min(self.scroll[mode], limit))
-
-    def page(self, mode: str, direction: str) -> None:
-        """菜单页里模式自己的 ▲ ▼。他人：▲ 看更早的、▼ 看更新的；屏幕：▲ 往上、▼ 往下。"""
-        if mode not in self.scroll:
-            return
-        up = direction == 'up'
-        delta = (1 if up else -1) if mode == 'others' else (-1 if up else 1)
-        self.scroll[mode] = max(0, self.scroll[mode] + delta)
-        self._clamp_scroll(self._wrist_payload(self.link.snapshot()))
-        self._last_page[mode] = time.time()
 
     # ---------- 事件 ----------
 
@@ -560,111 +378,194 @@ class OverlayApp:
                 except Exception:
                     pass
                 return False
-        while True:
-            ok, event = self.overlay.pollNextOverlayEvent(self.dash, event)
-            if not ok:
-                break
-            et = event.eventType
-            if et in (openvr.VREvent_MouseMove, openvr.VREvent_MouseButtonDown):
-                x = event.data.mouse.x
-                y = render.DASH_H - event.data.mouse.y   # OpenVR 鼠标坐标原点在左下
-                hit = self._hit(x, y)
-                if et == openvr.VREvent_MouseMove:
-                    self.dash_hover = hit
-                elif hit is not None:
-                    self.on_action(hit)
-            elif et == openvr.VREvent_OverlayShown:
-                self.dash_visible = True
-                self.render_dashboard(force=True)
-            elif et == openvr.VREvent_OverlayHidden:
-                self.dash_visible = False
-                self.dash_hover = None
-                self.dash_menu = None
         return True
 
-    def _hit(self, x, y):
-        for x0, y0, x1, y1, action in self.dash_hits:
-            if x0 <= x <= x1 and y0 <= y <= y1:
-                return action
-        return None
-
     def on_action(self, action) -> None:
-        log.info('点击 %s', action)
         kind = action[0]
-        link = self.link
+        link, unified = self.link, self.unified
         if kind == 'menu':
-            self.dash_menu = None if self.dash_menu == action[1] else action[1]
+            unified.settings_menu = None if unified.settings_menu == action[1] else action[1]
             return
-        # 其他点击（选了语言、点了菜单外面）都会收起菜单
-        self.dash_menu = None
-        if kind == 'close_menu':
+        unified.settings_menu = None
+        if kind == 'settings_toggle':
+            unified.settings_open = not unified.settings_open
+        elif kind == 'close_menu':
             return
-        if kind == 'mode':
-            _, mode, op = action
-            (link.start_modes if op == 'start' else link.stop_modes)([mode])
-        elif kind == 'mode_all':
-            modes = ['self', 'others', 'screen']
-            (link.start_modes if action[1] == 'start' else link.stop_modes)(modes)
+        elif kind == 'settings_tab' and action[1] in render.SETTINGS_TABS:
+            unified.settings_tab = action[1]
+        elif kind == 'toggle_lane':
+            lane = action[1]
+            enabled = not render.lane_enabled(link.snapshot(), self.settings.data, lane)
+            if lane == 'screenshot':
+                if self.spatial is None:
+                    self.settings.set('spatial_enabled', enabled)
+                else:
+                    self.spatial.set_enabled(enabled)
+            link.set_toggles(**{lane: enabled})
+        elif kind == 'toggle_vrc_mic_sync':
+            link.set_sync_vrc_mic(not link.snapshot().get('sync_vrc_mic_state', False))
         elif kind == 'lang':
             link.set_language(action[1], action[2])
-        elif kind == 'page':
-            self.page(action[1], action[2])
-        elif kind == 'dash_page':
-            self.dash_page = action[1]
         elif kind == 'adjust_group':
-            last = len(render.WRIST_ADJUST_GROUPS) - 1
-            self.adjust_group = max(0, min(last, self.adjust_group + int(action[1])))
+            last = len(render.adjust_groups(self.settings.get('mount'))) - 1
+            unified.adjust_group = max(0, min(last, unified.adjust_group + action[1]))
         elif kind == 'ui_lang':
             self.settings.set('ui_language', action[1])
-        elif kind == 'wrist':
-            self.settings.set(f'{action[1]}_wrist', action[2])
-            self.wrist_rendered[action[1]] = None
+        elif kind == 'mount':
+            self.settings.set('mount', action[1])
+            unified.adjust_group = 0
+        elif kind == 'panel_collapsed':
+            if not action[1] and not self.settings.get('overlay_visible'):
+                self.settings.set('overlay_visible', True)
+            unified.set_collapsed(action[1])
+        elif kind == 'reset_pose':
+            if self.settings.get('mount') == 'space':
+                self.settings.reset_space_pose()
+            else:
+                self.settings.reset_wrist_pose()
+            unified.reset_space()
+        elif kind == 'reset_spatial_offset':
+            self.settings.reset_spatial_offset()
+            if self.spatial is not None:
+                self.spatial._offset = None
+        elif kind == 'lock' and self.settings.get('mount') == 'space':
+            locked = not self.settings.get('space_locked')
+            self.settings.set('space_locked', locked)
+            if locked:
+                self.unified.cancel()
+        elif kind == 'panel_page':
+            self.unified.pages[action[1]] = action[2]
+        elif kind == 'confirm_mode':
+            link.self_confirm_mode(action[1])
+        elif kind == 'dictation_toggle':
+            link.self_dictation('toggle')
+        elif kind == 'pending':
+            link.self_confirm_action(*action[1:])
+        elif kind in ('keyboard_toggle', 'keyboard_reset'):
+            keyboard = getattr(self, 'keyboard', None)
+            if keyboard is not None:
+                (keyboard.toggle if kind == 'keyboard_toggle' else keyboard.reset_pose)()
         elif kind == 'toggle':
-            self.settings.set(action[1], not self.settings.get(action[1]))
+            key = action[1]
+            value = not self.settings.get(key)
+            if key == 'overlay_visible':
+                self.settings.set(key, value)
+                unified.settings_open = False
+                unified.set_collapsed(not value)
+            else:
+                self.settings.set(key, value)
         elif kind == 'adjust':
             self.settings.adjust(action[1], action[2])
-        elif kind == 'reset_wrist':
-            self.settings.reset_wrist_pose()
-        elif kind == 'screen_translate':
-            link.screen_translate()
+        elif kind == 'spatial_ocr_provider':
+            link.set_spatial_ocr_provider(action[1])
+
+    def _set_overlay_visibility(self, visible, **settings):
+        self.settings.set_many(dict(settings, overlay_visible=visible))
+        self.unified.settings_open = False
+        self.unified.settings_menu = None
+        self.unified.set_collapsed(False)
+        if not visible:
+            self.unified.hide_and_cancel()
 
     def apply_link_commands(self) -> None:
-        """主程序推来的命令（语音控制插件「左手显示屏幕」之类），和在菜单页里点一样。"""
+        """主程序推来的命令（语音控制插件「左手显示字幕」之类），与悬浮窗共用可见性设置。"""
         for command in self.link.pop_commands():
             if command.get('kind') != 'wrist':
                 continue
             content = command.get('content')
             side = command.get('side')
-            sides = ('left', 'right') if side == 'both' else (side,)
-            for one in sides:
-                if one in ('left', 'right') and content in ('others', 'self', 'screen', 'off'):
-                    self.settings.set(f'{one}_wrist', content)
-                    self.wrist_rendered[one] = None
-                    log.info('主程序命令：%s手腕显示 %s', '左' if one == 'left' else '右', content)
+            if side not in ('left', 'right', 'both') or content not in ('others', 'self', 'off'):
+                continue
+            mount = self.settings.get('mount')
+            if content == 'off':
+                if side == 'both' or mount == f'{side}_wrist':
+                    self._set_overlay_visibility(False)
+            else:
+                self._set_overlay_visibility(True, mount=mount if side == 'both' else f'{side}_wrist')
+
+    def _world_frame(self, dashboard, now):
+        try:
+            sample = self.inputs.poll() if self.inputs else tracked_frame(self.system, self.poses)
+        except openvr.OpenVRError:
+            sample = InputFrame()
+        version = self.link.version
+        snapshot = self.link.snapshot()
+        payload = self._subtitle_payload(snapshot)
+        language = self.ui_language(payload)
+        link_state = self._link_state()
+        toast = link_state['toast']
+        spatial = payload.get('spatial')
+        payload['spatial'] = dict(spatial if isinstance(spatial, dict) else {},
+                                  ocr_provider=self._spatial_ocr_provider(payload))
+        if toast.startswith('i18n:confirm.'):
+            payload = dict(payload, _confirm_notice=toast[5:])
+        keyboard = getattr(self, 'keyboard', None)
+        keyboard_open = keyboard is not None and keyboard.open
+        capturing = self.spatial is not None and self.spatial.hiding_for_capture
+        visible = self.link.vr_mode
+        self.unified.prepare(
+            sample, payload, visible=visible, ui_lang=language,
+            version=(version, bool(snapshot), toast),
+            scroll=0, dashboard=dashboard, capturing=capturing, keyboard_open=keyboard_open,
+            link_state=link_state,
+        )
+        keyboard_args = dict(unified=self.unified, visible=visible, ui_lang=language, dashboard=dashboard)
+        if keyboard is not None:
+            keyboard.prepare(sample, payload, capturing=capturing, **keyboard_args)
+        was_capturing = capturing
+        if self.spatial is not None:
+            self.spatial.language = language
+            self.spatial.ocr_provider = payload['spatial']['ocr_provider']
+            vr_enabled = self.link.vr_overlay_enabled
+            self.spatial.step(
+                sample, now, dashboard=dashboard or not vr_enabled, unified=self.unified, keyboard=keyboard,
+                screenshot_enabled=vr_enabled and (payload.get('toggles') or {}).get('screenshot', True),
+            )
+            capturing = self.spatial.hiding_for_capture
+        else:
+            arbitrate_world(sample, now, self.unified, keyboard)
+        self.unified.frame(capturing=capturing)
+        if keyboard is not None:
+            if keyboard.open and (not keyboard_open or (was_capturing and not capturing)):
+                keyboard.prepare(sample, payload, capturing=capturing, **keyboard_args)
+            keyboard.frame(capturing=capturing)
 
     # ---------- 主循环 ----------
 
     def run(self) -> None:
         log.info('VR 附属程序开始运行')
-        self.render_dashboard(force=True)
         while True:
-            started = time.time()
+            started = time.monotonic()
             if not self.poll_events():
                 break
             try:
                 self.apply_link_commands()
-                self.update_wrist_devices()
-                self.update_history()
-                self.render_wrists()
-                self.update_wrist_visibility()
-                if self.dash_visible or self.overlay.isDashboardVisible():
-                    self.render_dashboard()
+                if self._history_version != self.link.version:
+                    self.update_history()
+                dashboard = bool(self.overlay.isDashboardVisible())
+                now = time.monotonic()
+                self._world_frame(dashboard, now)
             except Exception:
                 # 某一帧出错就跳过，别让整个附属程序崩掉
                 if started - self._last_loop_error > 10:
                     self._last_loop_error = started
                     log.exception('主循环出错，已跳过这一帧')
-            time.sleep(max(0.0, FRAME_INTERVAL - (time.time() - started)))
+            time.sleep(max(0.0, FRAME_INTERVAL - (time.monotonic() - started)))
+
+    def close(self) -> None:
+        try:
+            if self.spatial is not None:
+                self.spatial.close()
+        finally:
+            try:
+                keyboard = getattr(self, 'keyboard', None)
+                if keyboard is not None:
+                    keyboard.close()
+            finally:
+                try:
+                    self.unified.close()
+                finally:
+                    self._close_d3d()
 
 
 def main(argv=None) -> int:
@@ -674,6 +575,9 @@ def main(argv=None) -> int:
     parser.add_argument('--udp-port', type=int, default=5012)
     args = parser.parse_args(argv)
 
+    if FROZEN:
+        os.makedirs(DATA_DIR, exist_ok=True)
+        os.chdir(os.path.dirname(sys.executable))
     setup_logging()
     try:
         link = MainLink(args.main_url, args.udp_port)
@@ -700,7 +604,11 @@ def main(argv=None) -> int:
         return 1
     try:
         register_with_steamvr()
-        OverlayApp(link, Settings()).run()
+        app = OverlayApp(link, Settings())
+        try:
+            app.run()
+        finally:
+            app.close()
     finally:
         link.stop()
         try:

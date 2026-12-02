@@ -47,6 +47,11 @@ class TranslationConfig:
     translation_api_type: str = "openrouter_streaming"
     """Which API backend to use (key into the API class registry)."""
 
+    local_translation_model: str = "qwen2.5-3b"
+    local_translation_custom_path: str = ""
+    local_translation_n_gpu_layers: int = -1
+    local_translation_n_ctx: int = 2048
+
     translate_partial_results: bool = True
     """Whether to translate partial (streaming, mid-sentence) results."""
 
@@ -124,6 +129,10 @@ def config_from_module(module: object) -> TranslationConfig:
         secondary_target_language=getattr(module, "SECONDARY_TARGET_LANGUAGE", None),
         fallback_language=getattr(module, "FALLBACK_LANGUAGE", "en"),
         translation_api_type=getattr(module, "TRANSLATION_API_TYPE", "openrouter_streaming"),
+        local_translation_model=getattr(module, "LOCAL_TRANSLATION_MODEL", "qwen2.5-3b"),
+        local_translation_custom_path=getattr(module, "LOCAL_TRANSLATION_CUSTOM_PATH", ""),
+        local_translation_n_gpu_layers=getattr(module, "LOCAL_TRANSLATION_N_GPU_LAYERS", -1),
+        local_translation_n_ctx=getattr(module, "LOCAL_TRANSLATION_N_CTX", 2048),
         translate_partial_results=getattr(module, "TRANSLATE_PARTIAL_RESULTS", True),
         context_prefix=getattr(module, "CONTEXT_PREFIX", ""),
         translation_context_size=getattr(module, "TRANSLATION_CONTEXT_SIZE", 6),

@@ -1,0 +1,104 @@
+{
+  "controller_type": "knuckles",
+  "category": "steamvr_input",
+  "name": "Ganlan Spatial Translation",
+  "description": "Trigger, grip, stick, poses and haptics",
+  "bindings": {
+    "/actions/spatial": {
+      "poses": [
+        {
+          "path": "/user/hand/left/pose/raw",
+          "output": "/actions/spatial/in/hand_pose_left"
+        },
+        {
+          "path": "/user/hand/right/pose/raw",
+          "output": "/actions/spatial/in/hand_pose_right"
+        }
+      ],
+      "haptics": [
+        {
+          "path": "/user/hand/left/output/haptic",
+          "output": "/actions/spatial/out/haptic_left"
+        },
+        {
+          "path": "/user/hand/right/output/haptic",
+          "output": "/actions/spatial/out/haptic_right"
+        }
+      ],
+      "sources": [
+        {
+          "path": "/user/hand/left/input/trigger",
+          "mode": "button",
+          "inputs": {
+            "click": {
+              "output": "/actions/spatial/in/trigger"
+            }
+          },
+          "parameters": {
+            "click_activate_threshold": "0.65",
+            "click_deactivate_threshold": "0.55"
+          }
+        },
+        {
+          "path": "/user/hand/left/input/grip",
+          "mode": "button",
+          "inputs": {
+            "click": {
+              "output": "/actions/spatial/in/grip"
+            }
+          },
+          "parameters": {
+            "click_activate_threshold": "0.65",
+            "click_deactivate_threshold": "0.55",
+            "force_input": "force"
+          }
+        },
+        {
+          "path": "/user/hand/left/input/joystick",
+          "mode": "joystick",
+          "inputs": {
+            "position": {
+              "output": "/actions/spatial/in/stick"
+            }
+          }
+        },
+        {
+          "path": "/user/hand/right/input/trigger",
+          "mode": "button",
+          "inputs": {
+            "click": {
+              "output": "/actions/spatial/in/trigger"
+            }
+          },
+          "parameters": {
+            "click_activate_threshold": "0.65",
+            "click_deactivate_threshold": "0.55"
+          }
+        },
+        {
+          "path": "/user/hand/right/input/grip",
+          "mode": "button",
+          "inputs": {
+            "click": {
+              "output": "/actions/spatial/in/grip"
+            }
+          },
+          "parameters": {
+            "click_activate_threshold": "0.65",
+            "click_deactivate_threshold": "0.55",
+            "force_input": "force"
+          }
+        },
+        {
+          "path": "/user/hand/right/input/joystick",
+          "mode": "joystick",
+          "inputs": {
+            "position": {
+              "output": "/actions/spatial/in/stick"
+            }
+          }
+        }
+      ]
+    }
+  }
+}

@@ -1,7 +1,7 @@
 """打包甘岚翻译的安装程序。
 
 用法（在仓库根目录）：
-    .venv\\Scripts\\python.exe installer\\build.py                打包（先自己跑好 PyInstaller）
+    .venv\\Scripts\\python.exe installer\\build.py                打包（先运行 scripts/build_dev_exe.py）
     .venv\\Scripts\\python.exe installer\\build.py --pyinstaller  先跑 PyInstaller 再打包
 
 步骤：
@@ -31,6 +31,10 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parent
+if __name__ == '__main__':
+    sys.path.insert(0, str(ROOT))
+from scripts.build_dev_exe import PRESERVED_PATHS, build_dev_exe
+
 BUILD = ROOT / 'build_installer'
 DIST = BUILD / 'dist' / 'GanlanTranslate'
 UI_ZIP = BUILD / 'setup_ui.zip'
@@ -168,9 +172,12 @@ def collect_files(dist: Path) -> list[tuple[str, int, int]]:
     """[(相对路径, 大小, 修改时间 FILETIME)]，按路径排序。"""
     files = []
     for path in dist.rglob('*'):
+        relative = path.relative_to(dist)
+        if any(relative == user_path or user_path in relative.parents for user_path in PRESERVED_PATHS):
+            continue
         if path.is_file():
             st = path.stat()
-            files.append((path.relative_to(dist).as_posix(), st.st_size, _filetime(st.st_mtime_ns)))
+            files.append((relative.as_posix(), st.st_size, _filetime(st.st_mtime_ns)))
     files.sort(key=lambda f: f[0].lower())
     return files
 
@@ -320,8 +327,7 @@ def main(argv=None) -> int:
     version = read_version()
     print(f'甘岚翻译 {version}')
     if args.pyinstaller:
-        subprocess.run([sys.executable, '-m', 'PyInstaller', 'GanlanTranslate.spec', '--noconfirm',
-                        '--distpath', str(BUILD / 'dist'), '--workpath', str(BUILD / 'work')], check=True, cwd=ROOT)
+        build_dev_exe(ROOT)
     if not (DIST / 'GanlanTranslate.exe').is_file():
         raise SystemExit(f'找不到 {DIST}\\GanlanTranslate.exe，先跑 PyInstaller（或加 --pyinstaller）')
     stub = STUB_DIR / 'GanlanSetup.exe' if args.skip_stub else build_stub()

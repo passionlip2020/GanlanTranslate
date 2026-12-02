@@ -3,9 +3,12 @@
 自动检测并应用系统网络代理设置
 """
 import os
+from functools import wraps
+import threading
 import urllib.request
 
 _MANAGED_ENV_PREFIX = 'GANLAN_MANAGED_PROXY_'
+_proxy_env_lock = threading.RLock()
 _PROXY_ENV_MAP = {
     'http': ('HTTP_PROXY', 'http_proxy'),
     'https': ('HTTPS_PROXY', 'https_proxy'),
@@ -14,6 +17,14 @@ _PROXY_ENV_MAP = {
     'wss': ('WSS_PROXY', 'wss_proxy'),
     'no': ('NO_PROXY', 'no_proxy'),
 }
+
+
+def _serialize_proxy_env(function):
+    @wraps(function)
+    def serialized(*args, **kwargs):
+        with _proxy_env_lock:
+            return function(*args, **kwargs)
+    return serialized
 
 
 def _marker_name(env_name):
@@ -71,6 +82,7 @@ def _normalize_proxies(proxies):
     return normalized or None
 
 
+@_serialize_proxy_env
 def detect_system_proxy():
     """
     检测系统代理设置
@@ -91,17 +103,15 @@ def detect_system_proxy():
         proxies['https'] = https_proxy
     
     # 如果环境变量中没有设置，尝试使用 urllib 的系统代理检测
-    if not proxies:
-        try:
-            proxy_handler = urllib.request.ProxyHandler()
-            if proxy_handler.proxies:
-                proxies = proxy_handler.proxies
-        except Exception:
-            pass
+    try:
+        proxies = {**urllib.request.ProxyHandler().proxies, **proxies}
+    except Exception:
+        pass
     
     return _normalize_proxies(proxies)
 
 
+@_serialize_proxy_env
 def apply_system_proxy(proxies=None, override=False):
     """
     将检测到的系统代理写入当前进程环境变量，供 requests/httpx/urllib/
@@ -130,6 +140,7 @@ def apply_system_proxy(proxies=None, override=False):
     return resolved
 
 
+@_serialize_proxy_env
 def refresh_system_proxy_env():
     """
     刷新当前进程代理环境变量。

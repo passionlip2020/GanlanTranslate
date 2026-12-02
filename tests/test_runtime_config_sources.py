@@ -105,6 +105,11 @@ def test_web_defaults_are_complete_deepseek_profile():
     assert translation["llm_translation_formality"] == "medium"
     assert translation["llm_translation_style"] == "standard"
     assert translation["llm_parallel_fastest_mode"] == "off"
+    assert defaults["spatial"] == {
+        "target_language": "zh-CN", "ocr_provider": "cloud",
+        "ocr_base_url": config.DEFAULT_SCREEN_OCR_BASE_URL,
+        "ocr_model": "qwen3.5-ocr",
+    }
 
 
 def test_web_config_update_rolls_back_settings_and_credentials(monkeypatch):
@@ -112,10 +117,11 @@ def test_web_config_update_rolls_back_settings_and_credentials(monkeypatch):
 
     monkeypatch.setattr(config, "TARGET_LANGUAGE", "ja")
     monkeypatch.setattr(config, "LLM_API_KEY", "before-key")
+    monkeypatch.setattr(config, "SCREEN_OCR_API_KEY", "before-ocr")
 
     success, message_id, _message = ui_app.update_config(
         {
-            "api_keys": {"llm": "new-key"},
+            "api_keys": {"llm": "new-key", "screen_ocr": "new-ocr"},
             "translation": {
                 "target_language": "fr",
                 "openai_compat_extra_body_json": "[]",
@@ -127,6 +133,51 @@ def test_web_config_update_rolls_back_settings_and_credentials(monkeypatch):
     assert message_id == "msg.invalidExtraBodyJson"
     assert config.TARGET_LANGUAGE == "ja"
     assert config.LLM_API_KEY == "before-key"
+    assert config.SCREEN_OCR_API_KEY == "before-ocr"
+
+
+def test_spatial_ocr_settings_legacy_priority_and_credential_scope(monkeypatch):
+    from spatial_translation import resolve_ocr_settings
+    from ui import app as ui
+
+    for field, value in {
+        "API_MODE": "custom", "SPATIAL_OCR_PROVIDER": "cloud", "SPATIAL_TARGET_LANGUAGE": "zh-CN",
+        "SCREEN_OCR_API_KEY": "", "DASHSCOPE_API_KEY": "bailian-fixture",
+        "SCREEN_OCR_BASE_URL": config.DEFAULT_SCREEN_OCR_BASE_URL, "SCREEN_OCR_MODEL": "qwen3.5-ocr",
+        "SCREEN_OCR_TIMEOUT": 30.0, "CONFIG_APPLIED_AT_MS": config.CONFIG_APPLIED_AT_MS,
+    }.items():
+        monkeypatch.setattr(config, field, value)
+    snapshot = ui._snapshot_runtime_config()
+    try:
+        legacy = {"ocr_base_url": "https://custom.example/v1", "ocr_model": "legacy", "target_language": "en"}
+        client = ui.app.test_client()
+        assert client.post("/api/config", json={
+            "screen_translation": legacy, "SCREEN_OCR_MODEL": "qwen-vl-ocr-latest",
+            "SCREEN_OCR_TIMEOUT": 12, "spatial": {"ocr_provider": "local", "target_language": "ja"},
+            "api_keys": {"screen_ocr": "vision-fixture"},
+        }).json["success"]
+        assert config.SCREEN_OCR_TIMEOUT == 12.0
+        assert resolve_ocr_settings().model == "qwen-vl-ocr-latest"
+        assert resolve_ocr_settings().key == "vision-fixture"
+        fetched = client.get("/api/config")
+        assert fetched.json["spatial"] == {
+            "target_language": "ja", "ocr_provider": "local",
+            "ocr_base_url": "https://custom.example/v1", "ocr_model": "qwen-vl-ocr-latest",
+        }
+        assert config.SCREEN_OCR_API_KEY not in fetched.get_data(as_text=True)
+        assert client.post("/api/config", json={
+            "API_MODE": "bailian", "SCREEN_OCR_BASE_URL": config.DEFAULT_SCREEN_OCR_BASE_URL,
+        }).json["success"]
+        assert config.SCREEN_OCR_API_KEY == ""
+        settings = resolve_ocr_settings()
+        assert settings.model == "qwen-vl-ocr" and settings.key == config.DASHSCOPE_API_KEY
+        assert config.SCREEN_OCR_MODEL == "qwen-vl-ocr-latest"
+        assert not client.post("/api/config", json={
+            "SCREEN_OCR_TIMEOUT": -1, "api_keys": {"screen_ocr": "rollback-fixture"},
+        }).json["success"]
+        assert config.SCREEN_OCR_TIMEOUT == 12.0 and config.SCREEN_OCR_API_KEY == ""
+    finally:
+        ui._restore_runtime_config(snapshot)
 
 
 def test_runtime_credentials_replace_and_clear_without_environment_fallback(monkeypatch):
@@ -184,3 +235,31 @@ def test_removed_backends_migrate_to_default():
         assert ui_app._sanitize_preferred_backend(old) == "qwen_audio3"
         assert recognizer_factory.select_backend(old, config.VALID_ASR_BACKENDS) == "qwen_audio3"
     assert config.DEPRECATED_TRANSLATION_API_TYPES["deep" + "l"] == "openrouter_streaming"
+
+
+def test_confirm_is_browser_managed_and_mode_route_skips_translator_reload(monkeypatch):
+    from unittest.mock import Mock
+    import main
+    from presets import DEFAULT_PRESET_FIELDS
+    from ui import app as ui_app
+
+    monkeypatch.setenv('SELF_CONFIRM_BEFORE_SEND', 'true')
+    monkeypatch.setattr(config, 'SELF_CONFIRM_BEFORE_SEND', False)
+    monkeypatch.setattr(config, 'CONFIG_APPLIED_AT_MS', config.BACKEND_BOOT_MS)
+    monkeypatch.setattr(config, 'PREFERRED_ASR_BACKEND', 'qwen_audio3')
+    monkeypatch.setattr(ui_app, '_get_service_lifecycle', lambda: 'running')
+    loop = Mock()
+    monkeypatch.setattr(ui_app, 'service_loop', loop)
+    assert 'SELF_CONFIRM_BEFORE_SEND' in DEFAULT_PRESET_FIELDS
+    assert config.get_default_ui_config()['translation']['self_confirm_before_send'] is False
+    client = ui_app.app.test_client()
+    assert client.post('/api/config', json={'translation': {'self_confirm_before_send': 'yes'}}).status_code == 400
+    stamp = client.get('/api/status').json['config_applied_at_ms']
+    updated = client.post('/api/self-confirm/mode', json={'enabled': True})
+    assert updated.status_code == 200 and updated.json['config_applied_at_ms'] > stamp
+    loop.call_soon_threadsafe.assert_not_called()
+    assert client.get('/api/config').json['translation']['self_confirm_before_send'] is True
+    assert client.get('/api/status').json['self_confirm_mode'] is True
+    assert client.post('/api/config', json={'translation': {'self_confirm_before_send': False}}).status_code == 200
+    assert config.SELF_CONFIRM_BEFORE_SEND is False
+    loop.call_soon_threadsafe.assert_called_once_with(main.reinitialize_translator_compat)

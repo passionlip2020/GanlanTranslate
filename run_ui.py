@@ -22,6 +22,14 @@ def _run_panel_mode():
     panel_app.main(panel_args)
 
 
+def _exit_process(code):
+    web = sys.modules.get("ui.app")
+    runtime = getattr(web, "spatial_runtime", None)
+    if runtime is not None:
+        runtime.close()
+    os._exit(code)
+
+
 def _quit_process():
     """托盘退出 / 没有托盘时关窗口：关小面板，让 Qt 把网页存储（Key 等）写完再退出。
 
@@ -47,7 +55,7 @@ def _quit_process():
             asked = False
         if asked:
             time.sleep(8.0)   # 正常情况 1~2 秒内主线程就退出了，走不到下面
-        os._exit(0)
+        _exit_process(0)
 
     threading.Thread(target=_do_quit, name="ganlan-quit", daemon=True).start()
 
@@ -149,7 +157,7 @@ def _run_desktop_ui_mode():
         print("已有 甘岚翻译 实例在运行，本实例将退出。")
         if not _activate_existing_instance():
             _show_message(_MSG_ALREADY_RUNNING)
-        os._exit(0)
+        _exit_process(0)
 
     from proxy_detector import refresh_system_proxy_env, print_proxy_info
     system_proxies = refresh_system_proxy_env()
@@ -161,19 +169,20 @@ def _run_desktop_ui_mode():
         except Exception:
             pass
 
-    from ui.app import app, control_port_in_use
+    from ui.app import _ensure_vr_bridge, app, control_port_in_use
 
     if control_port_in_use(5001):
         # 开发版 ui/app.py 不走上面的单实例锁，只能靠端口判断
         print("端口 5001 已被占用：已经有一个甘岚翻译在运行，本实例将退出。")
         if not _activate_existing_instance(timeout=1.0):
             _show_message(_MSG_PORT_IN_USE)
-        os._exit(0)
+        _exit_process(0)
 
     flask_error = []
 
     def _run_flask():
         try:
+            _ensure_vr_bridge()
             app.run(host='127.0.0.1', port=5001, debug=False, use_reloader=False, threaded=True)
         except Exception as exc:
             flask_error.append(exc)
@@ -191,9 +200,15 @@ def _run_desktop_ui_mode():
     # 安装程序升级前调 /api/quit，像托盘「退出」一样正常退出
     try:
         import ui.app as _ui_app_module
-        from qt_ui import show_window as _qt_show_window
+        from qt_ui import (
+            show_window as _qt_show_window,
+            trigger_desktop_snip as _qt_trigger_desktop_snip,
+            update_desktop_hotkey as _qt_update_desktop_hotkey,
+        )
         _ui_app_module.set_show_window_handler(_qt_show_window)
         _ui_app_module.set_quit_handler(_quit_process)
+        _ui_app_module.set_desktop_snip_handler(_qt_trigger_desktop_snip)
+        _ui_app_module.set_desktop_hotkey_handler(_qt_update_desktop_hotkey)
     except Exception as exc:
         print(f"[ui] 注册显示窗口接口失败: {exc!r}")
 
@@ -219,10 +234,222 @@ def _run_desktop_ui_mode():
             release_single_instance()
         except Exception:
             pass
-    os._exit(exit_code or 0)
+    _exit_process(exit_code or 0)
+
+
+def _self_check():
+    import asyncio
+    import http.client
+    import json
+    import socket
+    from types import SimpleNamespace
+    from unittest.mock import patch
+
+    connect = socket.socket.connect
+
+    def connect_for_oscquery(sock, address):
+        # OSCQuery probes the default network interface at import time. Use loopback for the probe.
+        if sock.type == socket.SOCK_DGRAM and address == ("1.1.1.1", 0):
+            address = ("127.0.0.1", 0)
+        return connect(sock, address)
+
+    with patch.object(socket.socket, "connect", connect_for_oscquery):
+        import vrchat_oscquery.common
+
+    import main
+    import qt_ui
+    import streaming_translation
+    import config
+    from app_state import AppState, get_state, set_state
+    from PySide6.QtCore import QEventLoop, QTimer, qVersion
+    from PySide6.QtWebEngineCore import QWebEnginePage, QWebEngineProfile
+    from PySide6.QtWidgets import QApplication
+    from proctap._native import ProcessLoopback
+    from self_correction import resolve_rules
+    from recognition_handler import VRChatRecognitionCallback
+    from shared.self_check import check_main_asr_runtime, loopback_http
+    from speech_recognizers.base_speech_recognizer import RecognitionEvent
+    from pythonosc.osc_packet import OscPacket
+    from soundcard import all_microphones
+    from ui import app as web
+    from spatial_translation import SpatialTranslationRuntime
+    from streaming_translation import pipeline
+
+    assert callable(main.main) and callable(qt_ui.run_qt_app)
+    assert callable(ProcessLoopback) and callable(all_microphones)
+    print("Main service and Windows audio modules imported")
+    result = resolve_rules("周宇桐到了。", "把周雨桐改成周語桐")
+    assert (result.status, result.text) == ("applied", "周語桐到了。"), result
+    print("Self-correction and pypinyin homophone lookup passed")
+
+    web.app.testing = True
+    client = web.app.test_client()
+    index = client.get("/")
+    assert index.status_code == 200
+    assert all(field in index.data for field in (
+        b"self-correction-mode", b"self-asr-glossary-fix-enabled", b"self-confirm-before-send",
+        b'id="asr-backend"', b'id="others-asr-backend"',
+    ))
+    panel = client.get("/panel")
+    assert panel.status_code == 200
+    assert b'id="correction-undo"' in panel.data and b"createElement(token.op" in panel.data
+    assert b'id="pending-confirm"' in panel.data
+    for script in ("main.js", "i18n.js"):
+        with client.get(f"/static/js/{script}") as response:
+            assert response.status_code == 200 and response.data, script
+    print("Flask rendered / and /panel and served both JavaScript files")
+
+    def offline_translate(_translator, text, target, **_kwargs):
+        return f"[{target}] {text}"
+
+    async def check_routes():
+        loop = asyncio.get_running_loop()
+        undo_request = {"utterance_id": "a" * 32, "revision": 1}
+
+        async def undo(utterance_id, revision):
+            return {"utterance_id": utterance_id, "revision": revision} == undo_request
+
+        state = SimpleNamespace(
+            translator=object(), executor=None, language_detector=None,
+            recognition_callback=SimpleNamespace(loop=loop, undo_correction=undo),
+        )
+        runtime = SpatialTranslationRuntime(web._config_write_lock)
+        with (
+            patch.object(web, "service_loop", loop),
+            patch.object(web, "_get_service_lifecycle", return_value="running"),
+            patch.object(web, "spatial_runtime", runtime),
+            patch("app_state.get_state", return_value=state),
+            patch.object(pipeline, "build_spatial_translator", return_value=object()),
+            patch.object(config, "SPATIAL_TARGET_LANGUAGE", "ja"),
+            patch.object(streaming_translation, "translate_with_backend", offline_translate),
+        ):
+            try:
+                spatial = await asyncio.to_thread(
+                    client.post, "/api/vr/spatial-translate",
+                    json={"capture_id": 12, "blocks": ["Hello", "Exit"]},
+                )
+            finally:
+                await asyncio.to_thread(runtime.close)
+            assert spatial.status_code == 200, spatial.data
+            assert spatial.json == {
+                "capture_id": 12, "target_lang": "ja", "translations": ["[ja] Hello", "[ja] Exit"],
+            }, spatial.json
+            response = await asyncio.to_thread(client.post, "/api/self-correction/undo", json=undo_request)
+            assert response.status_code == 200 and response.json == {"success": True}, response.data
+
+    asyncio.run(check_routes())
+    print("Flask POST spatial translation and undo returned HTTP 200 with local test doubles")
+
+    async def check_confirmation(port, udp):
+        state = AppState()
+        state.language_detector = SimpleNamespace(detect=lambda text: {"language": "zh-CN"})
+        callback = state.recognition_callback = VRChatRecognitionCallback(state)
+        callback.loop = asyncio.get_running_loop()
+        prior_state = get_state()
+        set_state(state)
+
+        def request(path, data=None):
+            connection = http.client.HTTPConnection("127.0.0.1", port, timeout=4)
+            try:
+                if data is None:
+                    connection.request("GET", path)
+                else:
+                    connection.request("POST", path, json.dumps(data), {"Content-Type": "application/json"})
+                response = connection.getresponse()
+                return response.status, json.loads(response.read())
+            finally:
+                connection.close()
+
+        async def api(path, data=None):
+            return await asyncio.to_thread(request, path, data)
+
+        try:
+            assert (await api("/api/self-confirm/mode", {"enabled": True}))[0] == 200
+            callback.on_result(RecognitionEvent(text="周宇桐到了。", is_final=False))
+            callback.on_result(RecognitionEvent(text="周宇桐到了。", is_final=True))
+            callback.on_result(RecognitionEvent(text="修正识别，把周雨桐改成周語桐", is_final=True))
+            _, payload = await api("/api/subtitles")
+            draft = payload["self"]
+            assert draft["pending"] == "周語桐到了。" and draft["pending_revision"] == 2, draft
+            version = {"pending_id": draft["pending_id"], "revision": draft["pending_revision"]}
+            confirm = "/api/self-confirm/confirm"
+            assert (await api(confirm, dict(version, revision=1)))[0] == 409
+            udp.setblocking(False)
+            try:
+                udp.recv(65535)
+            except BlockingIOError:
+                pass
+            else:
+                raise AssertionError("OSC output before confirmation")
+            udp.settimeout(4)
+            assert (await api(confirm, version))[0] == 202
+            assert (await api(confirm, version))[0] == 409
+            packets = [await asyncio.to_thread(udp.recv, 65535) for _ in range(2)]
+            messages = [timed.message for packet in packets for timed in OscPacket(packet).messages]
+            assert [(m.address, m.params) for m in messages] == [
+                ("/chatbox/typing", [False]), ("/chatbox/input", ["周語桐到了。", True, True]),
+            ]
+            _, payload = await api("/api/subtitles")
+            assert payload["self"]["confirm_status"] == "sent" and payload["original"] == "周語桐到了。"
+            callback.on_result(RecognitionEvent(text="清空测试", is_final=True))
+            _, payload = await api("/api/subtitles")
+            draft = payload["self"]
+            assert (await api("/api/self-confirm/clear", {
+                "pending_id": draft["pending_id"], "revision": draft["pending_revision"],
+            }))[0] == 200
+            assert not (await api("/api/subtitles"))[1]["self"]["pending"]
+            assert (await api("/api/self-confirm/mode", {"enabled": False}))[0] == 200
+        finally:
+            callback.close_outputs()
+            set_state(prior_state)
+            for executor in (state.executor, state.audio_executor, state.asr_send_executor):
+                executor.shutdown()
+
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as udp, loopback_http(web.app) as port:
+        check_main_asr_runtime(port)
+        udp.bind(("127.0.0.1", 0))
+        with (
+            patch.object(config, "PREFERRED_ASR_BACKEND", "qwen"),
+            patch.object(config, "SELF_CONFIRM_BEFORE_SEND", False),
+            patch.object(config, "SELF_CORRECTION_MODE", "rules"),
+            patch.object(config, "ENABLE_TRANSLATION", False),
+            patch.object(config, "REMOVE_TRAILING_PERIOD", False),
+            patch.object(config, "OSC_CLIENT_IP", "127.0.0.1"),
+            patch.object(config, "OSC_SEND_TARGET_PORT", udp.getsockname()[1]),
+        ):
+            asyncio.run(check_confirmation(port, udp))
+        print(f"Self-confirm HTTP/OSC passed on isolated loopback port {port}: draft, edit, 409, confirm, clear")
+
+    os.environ.setdefault("QTWEBENGINE_CHROMIUM_FLAGS", "--disable-background-networking")
+    qt = QApplication([sys.argv[0]])
+    profile = QWebEngineProfile()
+    page = QWebEnginePage(profile)
+    event_loop = QEventLoop()
+    loaded = []
+
+    def on_loaded(ok):
+        loaded.append(ok)
+        event_loop.quit()
+
+    page.loadFinished.connect(on_loaded)
+    timer = QTimer()
+    timer.setSingleShot(True)
+    timer.timeout.connect(event_loop.quit)
+    timer.start(15000)
+    page.setHtml("<title>Ganlan self-check</title>")
+    if not loaded:
+        event_loop.exec()
+    timer.stop()
+    assert loaded == [True] and page.title() == "Ganlan self-check", loaded
+    del page, profile
+    qt.quit()
+    print(f"QtWebEngine rendered an in-memory page (Qt {qVersion()})")
 
 
 if __name__ == '__main__':
+    if sys.argv[1:2] == ['--self-check']:
+        from shared.self_check import run_self_check
+        sys.exit(run_self_check(_self_check, "GanlanTranslate"))
     if len(sys.argv) >= 2 and sys.argv[1] == '--panel-app':
         _run_panel_mode()
     else:

@@ -16,13 +16,15 @@ _lock = threading.Lock()
 _panel_processes: List[dict] = []
 # 网页上次打开悬浮窗用的选项（置顶、快捷语言）；托盘打开时照着用
 _last_options: dict = {}
-# 网页 /api/open-panel 用的位置：三个窗口上下错开
-PANEL_WINDOW_Y = {"self": 80, "others": 270, "screen": 520}
+# 网页 /api/open-panel 用的位置：集成悬浮窗与兼容分窗
+PANEL_WINDOW_Y = {"unified": 80, "self": 80, "others": 270}
 
 
 def _role_key(role: str) -> str:
-    key = str(role).strip().lower()
-    return key if key in ("others", "screen") else "self"
+    key = str(role or "unified").strip().lower()
+    if key in {"unified", "self", "others"}:
+        return key
+    return "unified"
 
 
 def _build_launch_command(
@@ -31,7 +33,7 @@ def _build_launch_command(
     panel_width: int,
     quick_lang_enabled: bool,
     quick_langs: List[str],
-    role: str = "self",
+    role: str = "unified",
     window_x: Optional[int] = None,
     window_y: Optional[int] = None,
 ) -> List[str]:
@@ -76,7 +78,7 @@ def launch_panel(
     panel_width: int = 600,
     quick_lang_enabled: bool = True,
     quick_langs: Optional[List[str]] = None,
-    role: str = "self",
+    role: str = "unified",
     window_x: Optional[int] = None,
     window_y: Optional[int] = None,
 ) -> bool:
@@ -109,6 +111,29 @@ def launch_panel(
     return True
 
 
+def launch_unified_panel(
+    *,
+    floating_mode: bool = True,
+    reverse_enabled: bool = False,
+    panel_width: int = 600,
+    quick_lang_enabled: bool = True,
+    quick_langs: Optional[List[str]] = None,
+    window_x: Optional[int] = 80,
+    window_y: Optional[int] = 80,
+) -> bool:
+    """启动集成版桌面悬浮窗（自我 + 他人合一）。"""
+    return launch_panel(
+        floating_mode=floating_mode,
+        reverse_enabled=reverse_enabled,
+        panel_width=max(300, int(panel_width)),
+        quick_lang_enabled=quick_lang_enabled,
+        quick_langs=quick_langs,
+        role="unified",
+        window_x=window_x,
+        window_y=window_y,
+    )
+
+
 def launch_translation_panels(
     *,
     floating_mode: bool,
@@ -117,32 +142,17 @@ def launch_translation_panels(
     quick_lang_enabled: bool = True,
     quick_langs: Optional[List[str]] = None,
 ) -> bool:
-    """同时打开自我翻译与翻译他人两个悬浮窗。"""
-    width = max(300, int(panel_width))
-    self_ok = launch_panel(
+    """启动桌面翻译悬浮窗（默认单窗口集成自我与他人）。"""
+    return launch_unified_panel(
         floating_mode=floating_mode,
         reverse_enabled=reverse_enabled,
-        panel_width=width,
+        panel_width=panel_width,
         quick_lang_enabled=quick_lang_enabled,
         quick_langs=quick_langs,
-        role="self",
-        window_x=80,
-        window_y=80,
     )
-    others_ok = launch_panel(
-        floating_mode=floating_mode,
-        reverse_enabled=False,
-        panel_width=width,
-        quick_lang_enabled=quick_lang_enabled,
-        quick_langs=quick_langs,
-        role="others",
-        window_x=80,
-        window_y=80 + 190,
-    )
-    return self_ok or others_ok
 
 
-def launch_panel_like_last(role: str) -> bool:
+def launch_panel_like_last(role: str = "unified") -> bool:
     """托盘用：按网页上次打开悬浮窗的选项打开这个角色的（网页还没打开过就置顶、默认快捷语言）。"""
     import config
     role_key = _role_key(role)
@@ -150,7 +160,7 @@ def launch_panel_like_last(role: str) -> bool:
         options = dict(_last_options)
     return launch_panel(
         floating_mode=bool(options.get("floating_mode", True)),
-        reverse_enabled=bool(getattr(config, "ENABLE_REVERSE_TRANSLATION", False)) if role_key == "self" else False,
+        reverse_enabled=bool(getattr(config, "ENABLE_REVERSE_TRANSLATION", False)) if role_key in {"unified", "self"} else False,
         panel_width=int(options.get("panel_width") or getattr(config, "PANEL_WIDTH", 600)),
         quick_lang_enabled=bool(options.get("quick_lang_enabled", True)),
         quick_langs=options.get("quick_langs"),
@@ -161,7 +171,7 @@ def launch_panel_like_last(role: str) -> bool:
 
 
 def running_roles() -> set:
-    """开着的悬浮窗是哪几个（self / others / screen）。"""
+    """开着的悬浮窗是哪几个（self / others）。"""
     with _lock:
         _prune_locked()
         return {item.get("role") for item in _panel_processes}

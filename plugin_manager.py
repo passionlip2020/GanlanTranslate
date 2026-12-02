@@ -13,7 +13,6 @@
     filter_chatbox(text, ongoing)    发到 VRChat 聊天框之前，返回新文字（None = 不改，"" = 不发）
     on_self_result(event)            自我翻译出了一句终句
     on_others_result(event)          他人翻译出了一句
-    on_screen_result(event)          翻译画面完成一次
 filter_source / filter_partial_source / filter_chatbox 在识别、发送的线程里直接调用，要快；
 on_*_result 在插件自己的后台线程里排队调用。ctx.call_api / ctx.llm_chat 会等网络，别在上面这几个钩子里直接调。
 
@@ -54,7 +53,7 @@ ID_RE = re.compile(r'^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$')
 KEY_RE = re.compile(r'^[A-Za-z_][A-Za-z0-9_]{0,63}$')
 FIELD_TYPES = ('text', 'textarea', 'password', 'number', 'toggle', 'select')
 TEXT_LIMITS = {'text': 2000, 'password': 2000, 'textarea': 20000}
-EVENTS = ('self_result', 'others_result', 'screen_result')
+EVENTS = ('self_result', 'others_result')
 
 # 一个插件的钩子连续出错这么多次就不再打印（免得刷屏），下次启用时清零
 ERROR_LOG_LIMIT = 5

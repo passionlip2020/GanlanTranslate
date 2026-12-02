@@ -4,8 +4,8 @@
 （打开控制面板 / 开启小面板 / 退出）。现在用 QSystemTrayIcon，右键弹出自己画的菜单（白底、绿色悬停、圆角、淡入）：
 
 - 打开甘岚翻译（左键单击托盘图标也是）
-- 自我翻译 / 翻译他人 / 翻译画面：点一下启动或停止，右边是状态
-- 悬浮窗：自我 / 他人 / 屏幕 三个开关（显示方式是 VR 时不用悬浮窗，换成一行说明）
+- 自我翻译 / 翻译他人：点一下启动或停止，右边是状态
+- 悬浮窗：自我和他人两个开关（显示方式是 VR 时不用悬浮窗，换成一行说明）
 - 退出
 
 模式的状态和启停走本机接口（/api/status、/api/modes/start|stop，和 VR 附属程序一样，Key 用网页推过来的那份）；
@@ -26,7 +26,8 @@ from PySide6.QtWidgets import (
 )
 
 API = "http://127.0.0.1:5001/api"
-MODES = ("self", "others", "screen")
+MODES = ("self", "others", "screenshot")
+OVERLAYS = ("desktop", "vr")
 
 # 颜色照 ui/static/css/style.css 的令牌
 INK, INK_2, INK_3, INK_4 = "#12261A", "#3F5B49", "#7C9285", "#9AAFA1"
@@ -41,26 +42,20 @@ WIDTH = 248
 # 文字跟界面语言走（ui_locale：默认系统语言，网页里选过就跟网页）；用词和网页一样
 _TEXT = {
     "open": {"zh-CN": "打开甘岚翻译", "en": "Open Ganlan Translate", "ja": "甘嵐翻訳を開く", "ko": "간란 번역 열기"},
+    "snip": {"zh-CN": "框选截屏翻译", "en": "Snip & translate", "ja": "範囲選択翻訳", "ko": "영역 선택 번역"},
     "mode.self": {"zh-CN": "自我翻译", "en": "Self translation", "ja": "自己翻訳", "ko": "자기 번역"},
     "mode.others": {"zh-CN": "翻译他人", "en": "Translate others", "ja": "他者翻訳", "ko": "타인 번역"},
-    "mode.screen": {"zh-CN": "翻译画面", "en": "Translate screen", "ja": "画面翻訳", "ko": "화면 번역"},
-    "state.running": {"zh-CN": "运行中", "en": "Running", "ja": "実行中", "ko": "실행 중"},
-    "state.starting": {"zh-CN": "启动中…", "en": "Starting…", "ja": "起動中…", "ko": "시작 중…"},
-    "state.stopping": {"zh-CN": "停止中…", "en": "Stopping…", "ja": "停止中…", "ko": "중지 중…"},
-    "state.stopped": {"zh-CN": "未启动", "en": "Stopped", "ja": "停止", "ko": "중지됨"},
+    "mode.screenshot": {"zh-CN": "截屏翻译", "en": "Screenshot translation", "ja": "スクショ翻訳", "ko": "스크린샷 번역"},
+    "state.running": {"zh-CN": "已开启", "en": "On", "ja": "オン", "ko": "켜짐"},
+    "state.starting": {"zh-CN": "开启中…", "en": "Turning on…", "ja": "オンにしています…", "ko": "켜는 중…"},
+    "state.stopping": {"zh-CN": "关闭中…", "en": "Turning off…", "ja": "オフにしています…", "ko": "끄는 중…"},
+    "state.stopped": {"zh-CN": "已关闭", "en": "Off", "ja": "オフ", "ko": "꺼짐"},
     "state.error": {"zh-CN": "出错", "en": "Error", "ja": "エラー", "ko": "오류"},
-    "tip.start": {"zh-CN": "点一下启动", "en": "Click to start", "ja": "クリックで起動", "ko": "클릭하여 시작"},
-    "tip.stop": {"zh-CN": "点一下停止", "en": "Click to stop", "ja": "クリックで停止", "ko": "클릭하여 중지"},
-    "panels": {"zh-CN": "悬浮窗", "en": "Overlays", "ja": "フローティングウィンドウ", "ko": "플로팅 창"},
-    "panel.self": {"zh-CN": "自我", "en": "Self", "ja": "自分", "ko": "자기"},
-    "panel.others": {"zh-CN": "他人", "en": "Others", "ja": "他者", "ko": "타인"},
-    "panel.screen": {"zh-CN": "屏幕", "en": "Screen", "ja": "画面", "ko": "화면"},
-    "panels.vr": {
-        "zh-CN": "VR 显示方式：字幕在 SteamVR 手腕上",
-        "en": "VR mode: subtitles are on your SteamVR wrist",
-        "ja": "VR モード：字幕は SteamVR の手首に表示",
-        "ko": "VR 모드: 자막은 SteamVR 손목에 표시",
-    },
+    "tip.start": {"zh-CN": "点一下开启", "en": "Click to turn on", "ja": "クリックでオン", "ko": "클릭하여 켜기"},
+    "tip.stop": {"zh-CN": "点一下关闭", "en": "Click to turn off", "ja": "クリックでオフ", "ko": "클릭하여 끄기"},
+    "panels": {"zh-CN": "悬浮窗", "en": "Overlays", "ja": "オーバーレイ", "ko": "오버레이"},
+    "panel.desktop": {"zh-CN": "桌面悬浮窗", "en": "Desktop", "ja": "デスクトップ", "ko": "데스크톱"},
+    "panel.vr": {"zh-CN": "VR 悬浮窗", "en": "VR", "ja": "VR", "ko": "VR"},
     "quit": {"zh-CN": "退出", "en": "Quit", "ja": "終了", "ko": "종료"},
 }
 
@@ -163,10 +158,12 @@ class TrayMenu(QWidget):
     def __init__(self, icon: QIcon):
         super().__init__(None, Qt.WindowType.Popup | Qt.WindowType.FramelessWindowHint | Qt.WindowType.NoDropShadowWindowHint)
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
-        self._modes = {m: "stopped" for m in MODES}
+        self._modes = {m: "running" for m in MODES}
+        self._toggles = {m: True for m in MODES}
         self._errors = {m: "" for m in MODES}
-        self._pending = {}          # 刚点过、接口还没回来的模式：显示「启动中 / 停止中」
-        self._display_mode = "desktop"
+        self._pending = {}          # 刚点过、接口还没回来的模式
+        self._desktop_overlay_enabled = True
+        self._vr_overlay_enabled = True
         self._fetching = False
         self._status_ready.connect(self._on_status)
         self._mode_done.connect(self._done)
@@ -225,6 +222,13 @@ class TrayMenu(QWidget):
             box.addWidget(row)
         box.addWidget(self._separator())
 
+        self._snip = _Item(self._card)
+        self._snip_label = QLabel(self._snip)
+        self._snip.layout_.addWidget(self._snip_label, 1)
+        self._snip.clicked.connect(self._on_snip)
+        box.addWidget(self._snip)
+        box.addWidget(self._separator())
+
         self._panels_label = QLabel(self._card)
         self._panels_label.setObjectName("section")
         box.addWidget(self._panels_label)
@@ -233,20 +237,16 @@ class TrayMenu(QWidget):
         chips.setContentsMargins(8, 2, 8, 6)
         chips.setSpacing(6)
         self._chips = {}
-        for role in MODES:
+        for role in OVERLAYS:
             chip = QPushButton(self._chips_row)
             chip.setObjectName("chip")
             chip.setCheckable(True)
             chip.setCursor(Qt.CursorShape.PointingHandCursor)
             chip.setFixedHeight(28)
-            chip.clicked.connect(lambda _=False, r=role: self._toggle_panel(r))
+            chip.clicked.connect(lambda _=False, r=role: self._toggle_overlay(r))
             chips.addWidget(chip, 1)
             self._chips[role] = chip
         box.addWidget(self._chips_row)
-        self._vr_hint = QLabel(self._card)
-        self._vr_hint.setObjectName("hint")
-        self._vr_hint.setWordWrap(True)
-        box.addWidget(self._vr_hint)
         box.addWidget(self._separator())
 
         self._quit = _Item(self._card, danger=True)
@@ -296,6 +296,8 @@ class TrayMenu(QWidget):
 
     def _render(self) -> None:
         self._open_label.setText(_tr("open"))
+        self._snip_label.setText(_tr("snip"))
+        self._snip.setEnabled(bool(self._toggles.get("screenshot", True)))
         colors = {"running": GREEN_400, "starting": "#E2A33B", "stopping": "#E2A33B", "error": DANGER, "stopped": LINE_STRONG}
         state_colors = {"running": GREEN_600, "starting": WARN, "stopping": WARN, "error": DANGER, "stopped": INK_3}
         for mode, (row, dot, name, state_label) in self._mode_rows.items():
@@ -304,16 +306,13 @@ class TrayMenu(QWidget):
             state_label.setText(_tr("state." + state))
             state_label.setStyleSheet(f"color: {state_colors[state]};")
             dot.setStyleSheet(f"background: {colors[state]}; border-radius: 4px;")
-            tip = _tr("tip.stop" if state in ("running", "starting") else "tip.start")
+            tip = _tr("tip.stop" if self._toggles.get(mode, False) else "tip.start")
             row.setToolTip(self._errors[mode] + "\n" + tip if state == "error" and self._errors[mode] else tip)
         self._panels_label.setText(_tr("panels"))
-        vr = self._display_mode == "vr"
-        self._chips_row.setVisible(not vr)
-        self._vr_hint.setVisible(vr)
-        self._vr_hint.setText(_tr("panels.vr"))
-        open_roles = self._open_roles()
+        desktop_on = bool(self._open_roles()) or self._desktop_overlay_enabled
+        states = {"desktop": desktop_on, "vr": bool(self._vr_overlay_enabled)}
         for role, chip in self._chips.items():
-            on = role in open_roles
+            on = states[role]
             chip.setChecked(on)
             chip.setText(("✓ " if on else "") + _tr("panel." + role))
         self._quit_label.setText(_tr("quit"))
@@ -400,11 +399,23 @@ class TrayMenu(QWidget):
     def _on_status(self, status: dict) -> None:
         self._fetching = False
         modes = status.get("modes") or {}
+        toggles = status.get("toggles") or {}
         for mode in MODES:
+            if mode in toggles:
+                self._toggles[mode] = bool(toggles[mode])
+            if mode == "screenshot":
+                self._modes[mode] = "running" if self._toggles.get("screenshot", True) else "stopped"
+                self._errors[mode] = ""
+                continue
             raw = str(modes.get(mode, "stopped"))
             self._modes[mode] = _mode_state(raw)
+            if mode not in toggles:
+                self._toggles[mode] = self._modes[mode] in ("running", "starting")
             self._errors[mode] = raw.split(":", 1)[1].strip() if raw.startswith("error") and ":" in raw else ""
-        self._display_mode = str(status.get("display_mode") or "desktop")
+        if "desktop_overlay_enabled" in status:
+            self._desktop_overlay_enabled = bool(status["desktop_overlay_enabled"])
+        if "vr_overlay_enabled" in status:
+            self._vr_overlay_enabled = bool(status["vr_overlay_enabled"])
         if self.isVisible():
             self._render()
 
@@ -414,6 +425,19 @@ class TrayMenu(QWidget):
         self.hide()
         self.open_requested.emit()
 
+    def _on_snip(self) -> None:
+        if not self._toggles.get("screenshot", True):
+            return
+        self.hide()
+
+        def work():
+            try:
+                _api("/desktop/snip", {}, timeout=5.0)
+            except Exception as exc:
+                print(f"[tray] 触发桌面拉框截屏失败: {exc!r}")
+
+        threading.Thread(target=work, name="ganlan-tray-snip", daemon=True).start()
+
     def _on_quit(self) -> None:
         self.hide()
         self.quit_requested.emit()
@@ -421,18 +445,16 @@ class TrayMenu(QWidget):
     def _toggle_mode(self, mode: str) -> None:
         if mode in self._pending:
             return
-        stop = self._modes[mode] in ("running", "starting")
-        self._pending[mode] = "stopping" if stop else "starting"
+        target = not bool(self._toggles.get(mode, False))
+        self._pending[mode] = "starting" if target else "stopping"
+        self._toggles[mode] = target
         self._render()
 
         def work():
             try:
-                if stop:
-                    _api("/modes/stop", {"modes": [mode]}, timeout=70.0)
-                else:
-                    _api("/modes/start", {"modes": [mode], "api_keys": {}}, timeout=70.0)
+                _api("/toggles", {mode: target}, timeout=15.0)
             except Exception as exc:
-                print(f"[tray] {'停止' if stop else '启动'} {mode} 失败: {exc!r}")
+                print(f"[tray] 切换 {mode}={target} 失败: {exc!r}")
             self._mode_done.emit(mode)
 
         threading.Thread(target=work, name="ganlan-tray-mode", daemon=True).start()
@@ -442,25 +464,42 @@ class TrayMenu(QWidget):
         self._fetching = False
         self._refresh()
 
-    def _toggle_panel(self, role: str) -> None:
-        opened = role in self._open_roles()
+    def _toggle_overlay(self, role: str) -> None:
+        if role == "vr":
+            target = not bool(self._vr_overlay_enabled)
+            self._vr_overlay_enabled = target
+            chip = self._chips["vr"]
+            chip.setChecked(target)
+            chip.setText(("✓ " if target else "") + _tr("panel.vr"))
 
-        def work():
+            def work_vr():
+                try:
+                    _api("/vr/overlay-enabled", {"enabled": target}, timeout=5.0)
+                except Exception as exc:
+                    print(f"[tray] 切换 VR 悬浮窗失败: {exc!r}")
+                self._panel_done.emit()
+
+            threading.Thread(target=work_vr, name="ganlan-tray-vr-overlay", daemon=True).start()
+            return
+
+        opened = bool(self._open_roles()) or self._desktop_overlay_enabled
+        target = not opened
+        self._desktop_overlay_enabled = target
+
+        def work_desktop():
             try:
-                from panel_launcher import close_panel, launch_panel_like_last
-                if opened:
-                    close_panel(role)
+                if target:
+                    _api("/open-panel", {"role": "unified", "floating_mode": True}, timeout=5.0)
                 else:
-                    launch_panel_like_last(role)
+                    _api("/close-panel", {"role": "unified"}, timeout=5.0)
             except Exception as exc:
-                print(f"[tray] 切换悬浮窗 {role} 失败: {exc!r}")
+                print(f"[tray] 切换桌面悬浮窗失败: {exc!r}")
             self._panel_done.emit()
 
-        # 先按点过之后的样子画，进程起来 / 关掉要一会儿
-        chip = self._chips[role]
-        chip.setChecked(not opened)
-        chip.setText(("" if opened else "✓ ") + _tr("panel." + role))
-        threading.Thread(target=work, name="ganlan-tray-panel", daemon=True).start()
+        chip = self._chips["desktop"]
+        chip.setChecked(target)
+        chip.setText(("✓ " if target else "") + _tr("panel.desktop"))
+        threading.Thread(target=work_desktop, name="ganlan-tray-panel", daemon=True).start()
 
     def _render_if_visible(self) -> None:
         if self.isVisible():

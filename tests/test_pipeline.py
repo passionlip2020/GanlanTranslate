@@ -62,7 +62,7 @@ class TestAPIRegistry:
     def test_has_all_backends(self):
         expected = {
             "google_web", "google_dictionary", "openrouter",
-            "openrouter_streaming", "qwen_mt",
+            "openrouter_streaming", "qwen_mt", "local_llm",
         }
         assert set(TRANSLATION_API_CLASS_REGISTRY.keys()) == expected
 

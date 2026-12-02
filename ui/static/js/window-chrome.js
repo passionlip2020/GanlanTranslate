@@ -1,11 +1,4 @@
-/* 安装版窗口没有系统标题栏（2026-10-17 岚：要无头窗口）。
- *
- * 只在安装版的 Qt 窗口里生效（qt_ui/main_window.py 注入了 QWebChannel）；在浏览器里打开网页什么都不做。
- * - 右上角画最小化 / 最大化 / 关闭三个按钮，点了调 Qt。
- * - 网页最上面 DRAG_HEIGHT 这一条能拖动窗口：把这一条里能点的东西（窗口按钮、滚上来的顶栏按钮、提示条）
- *   的位置报给 Qt，其余地方 Qt 交给系统当标题栏（拖动、贴边吸附、双击最大化、右键窗口菜单）。
- * - 往下滚到页首图片下面时，这一条换成半透明的浅色底，按钮换深色。
- */
+// Qt treats the header as a native drag region, excluding interactive controls.
 (function () {
     'use strict';
 
@@ -13,7 +6,7 @@
         return;
     }
 
-    const DRAG_HEIGHT = 32;
+    const DRAG_HEIGHT = 46;
     const INTERACTIVE = [
         'a[href]', 'button', 'input', 'select', 'textarea', 'label', 'summary',
         '[role="button"]', '[onclick]', '[tabindex]:not([tabindex="-1"])',
@@ -44,7 +37,6 @@
         el.type = 'button';
         el.className = 'window-chrome-btn' + (action === 'close' ? ' close' : '');
         el.dataset.action = action;
-        el.tabIndex = -1;
         el.textContent = GLYPHS[action];
         el.addEventListener('click', () => {
             if (!bridge) return;
@@ -75,24 +67,9 @@
         refreshLabels();
     }
 
-    let heroBottom = -1;
-
-    // 页首图片滚出这一条后换浅色底；滚动条轨道在页首图片那一段跟着变深（style.css 第 15 节）
-    function syncSolid() {
-        const hero = document.querySelector('.hero');
-        const rect = hero ? hero.getBoundingClientRect() : null;
-        chrome.classList.toggle('solid', rect ? rect.bottom <= DRAG_HEIGHT : window.scrollY > 0);
-        const bottom = rect ? Math.round(rect.bottom + window.scrollY) : 0;
-        if (bottom !== heroBottom) {
-            heroBottom = bottom;
-            document.documentElement.style.setProperty('--app-hero-bottom', `${bottom}px`);
-        }
-    }
-
     function report() {
         frame = 0;
         if (!chrome || !bridge) return;
-        syncSolid();
         const holes = [];
         document.querySelectorAll(INTERACTIVE).forEach((el) => {
             const rect = el.getBoundingClientRect();
@@ -118,19 +95,16 @@
     function build() {
         document.documentElement.classList.add('app-window');
         chrome = document.createElement('div');
-        chrome.className = 'window-chrome';
+        chrome.className = 'window-chrome solid';
         chrome.setAttribute('aria-hidden', 'false');
-        const bg = document.createElement('div');
-        bg.className = 'window-chrome-bg';
         const buttons = document.createElement('div');
         buttons.className = 'window-chrome-buttons';
         buttons.appendChild(button('minimize'));
         maximizeButton = button('maximize');
         buttons.appendChild(maximizeButton);
         buttons.appendChild(button('close'));
-        chrome.appendChild(bg);
         chrome.appendChild(buttons);
-        document.body.appendChild(chrome);
+        document.querySelector('.desktop-header').appendChild(chrome);
         refreshLabels();
 
         window.addEventListener('scroll', scheduleReport, { passive: true });

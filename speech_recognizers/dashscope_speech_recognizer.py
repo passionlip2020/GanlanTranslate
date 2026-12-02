@@ -116,6 +116,15 @@ class DashscopeSpeechRecognizer(SpeechRecognizer):
         self._callback = callback
         self._adapter = _DashscopeCallbackAdapter(callback)
         self._recognition = Recognition(callback=self._adapter, **self._recognition_kwargs)
+        input_stream = getattr(self._recognition, "_input_stream_cycle", None)
+        ready = getattr(callback, "on_session_ready", None)
+        if input_stream is not None and ready is not None:
+            def acknowledged_input_stream():
+                # DashScope only consumes this iterator after task-started.
+                ready()
+                yield from input_stream()
+
+            self._recognition._input_stream_cycle = acknowledged_input_stream
 
     def _require_recognition(self) -> Recognition:
         if self._recognition is None:

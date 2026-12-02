@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ctypes
+from contextlib import nullcontext
 import sys
 from types import SimpleNamespace
 
@@ -25,12 +26,13 @@ def mf():
 class FakeAudioClient:
     """Stands in for IAudioClient**: client[0][0].lpVtbl.Method(client[0], ...)."""
 
-    def __init__(self, mf, mix_format: bytes):
+    def __init__(self, mf, mix_format: bytes, allocation_size=48):
         self.mf = mf
         self.mix_format = mix_format
         self.initialized = None
         self.flags = None
         self.released = 0
+        self.allocation_size = allocation_size
         self.ole32 = ctypes.WinDLL('ole32')
         self.ole32.CoTaskMemAlloc.restype = ctypes.c_void_p
         self.ole32.CoTaskMemAlloc.argtypes = [ctypes.c_size_t]
@@ -41,8 +43,8 @@ class FakeAudioClient:
     def GetMixFormat(self, this, pp_format):
         # Real GetMixFormat hands out CoTaskMemAlloc memory; SoundCard's
         # struct is 44 bytes unpacked, so leave room for it to read.
-        address = self.ole32.CoTaskMemAlloc(48)
-        ctypes.memset(address, 0, 48)
+        address = self.ole32.CoTaskMemAlloc(self.allocation_size)
+        ctypes.memset(address, 0, self.allocation_size)
         ctypes.memmove(address, self.mix_format, len(self.mix_format))
         pp_format[0] = self.mf._ffi.cast('WAVEFORMATEXTENSIBLE*', address)
         return 0
@@ -74,9 +76,9 @@ class FakeMicrophone:
         return self.client.as_pointer()
 
 
-def pcm16_stereo_waveformatex() -> bytes:
-    fmt = wm._WaveFormatEx(wFormatTag=1, nChannels=2, nSamplesPerSec=48000,
-                           nAvgBytesPerSec=48000 * 4, nBlockAlign=4, wBitsPerSample=16, cbSize=0)
+def pcm16_stereo_waveformatex(rate=48000) -> bytes:
+    fmt = wm._WaveFormatEx(wFormatTag=1, nChannels=2, nSamplesPerSec=rate,
+                           nAvgBytesPerSec=rate * 4, nBlockAlign=4, wBitsPerSample=16, cbSize=0)
     return bytes(fmt)
 
 
@@ -128,3 +130,48 @@ def test_failed_fallback_releases_client(mf):
     with pytest.raises(Exception):
         wm._open_recorder(FakeMicrophone(client), 16000, 1, 1024)
     assert client.released == 1
+
+
+def test_plain_pcm_channel_fallback_preserves_endpoint_and_releases_resources(mf, monkeypatch):
+    import soundcard
+
+    freed = []
+
+    def free_mix_format(pointer):
+        freed.append(int(mf._ffi.cast('uintptr_t', pointer)))
+        mf._ole32.CoTaskMemFree(pointer)
+
+    monkeypatch.setattr(soundcard, 'mediafoundation', SimpleNamespace(
+        _ffi=mf._ffi, _com=mf._com, _ole32=SimpleNamespace(CoTaskMemFree=free_mix_format),
+    ))
+
+    class PlainMicrophone(FakeMicrophone):
+        id = '{0.0.1.00000000}.{endpoint-id}'
+
+        @property
+        def channels(self):
+            raise AssertionError('SoundCard expected a 40-byte property')
+
+    client = FakeAudioClient(mf, pcm16_stereo_waveformatex(44100), allocation_size=18)
+    mic = PlainMicrophone(client)
+    other = SimpleNamespace(id='standard-endpoint', name='Standard Mic', channels=1)
+    backend = SimpleNamespace(
+        all_microphones=lambda include_loopback: [mic, other],
+        default_microphone=lambda: mic,
+    )
+    devices = wm.WasapiAudioDevices(backend=lambda: backend, apartment=nullcontext)
+    listed = devices.list_inputs()
+    assert listed['default_id'] == 'wasapi:' + mic.id
+    assert [(d['id'], d['max_input_channels']) for d in listed['devices']] == [
+        ('wasapi:' + mic.id, 2), ('wasapi:standard-endpoint', 1),
+    ]
+    session, index = devices.acquire('wasapi:' + mic.id)
+    try:
+        assert session.device_id == 'wasapi:' + mic.id
+        info = session.get_device_info_by_index(index)
+        assert info['maxInputChannels'] == 2
+        assert info['defaultSampleRate'] == 44100
+        assert info['prefer_native_rate'] is True
+    finally:
+        devices.release(session)
+    assert client.released == len(freed) == 2

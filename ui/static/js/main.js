@@ -69,6 +69,7 @@ const PANEL_FLOATING_MODE_DEFAULT = true;
 const LEGACY_LLM_TEMPLATE_STORAGE_PREFIX = 'llm_template_';
 const LEGACY_LLM_SELECTED_TEMPLATE_STORAGE_KEY = 'llm_selected_template';
 const LEGACY_REMOVED_KEY_STORAGE_KEYS = ['deepl_api_key', 'doubao_api_key', 'soniox_api_key'];
+const clearedApiKeyInputs = new Set();
 
 // 后端进程内凭据状态
 let runtimeCredentialStatus = {
@@ -83,25 +84,29 @@ let featureFlags = {
     engines: {},
 };
 
-let localAsrStatus = {
-    running: false,
-    engine: null,
-    status: '',
-    error: null,
-};
+const ASR_MODEL_SELECTORS = { self: 'asr-backend', others: 'others-asr-backend' };
+const CLOUD_DASHSCOPE_ASR = new Set(['qwen_audio3', 'qwen', 'dashscope']);
+const ASR_MODELS = new Set(['', ...CLOUD_DASHSCOPE_ASR, 'custom_stt', 'custom_audio',
+    'local:sensevoice', 'local:qwen3-asr']);
+const savedAsrChoices = { self: '', others: '' };
+const pendingAsrChoices = {};
+const asrSwitchErrors = {};
+let localAsrPayload = null;
+let asrModelUpdating = false;
+let lastAsrSaveError = '';
 
-function updateLocalAsrEngineHint() {
-    const el = document.getElementById('local-asr-engine-hint');
-    const engine = document.getElementById('local-asr-engine')?.value || 'sensevoice';
-    if (!el) return;
-    if (!isLocalAsrUiEnabled()) {
-        el.textContent = '';
-        return;
-    }
-    const t = window.i18n ? window.i18n.t : (key) => key;
-    const key =
-        engine === 'qwen3-asr' ? 'localAsr.engine.qwen3Hint' : 'localAsr.engine.sensevoiceHint';
-    el.textContent = t(key);
+function asrSelect(lane) {
+    return document.getElementById(ASR_MODEL_SELECTORS[lane]);
+}
+
+function asrChoiceForSave(lane) {
+    return pendingAsrChoices[lane] ? savedAsrChoices[lane] : asrSelect(lane)?.value || '';
+}
+
+function chosenAsrModel(lane) {
+    const self = asrSelect('self')?.value || '';
+    return (lane === 'others' && asrSelect('others')?.value)
+        || self || window.GanlanApiMode?.effective('').asrBackend || 'qwen_audio3';
 }
 
 function isLocalAsrUiEnabled() {
@@ -110,24 +115,16 @@ function isLocalAsrUiEnabled() {
 
 function getLocalAsrConfigFromForm() {
     return {
-        engine: document.getElementById('local-asr-engine')?.value || 'sensevoice',
         incremental_asr: document.getElementById('local-incremental-asr')?.checked ?? true,
         interim_interval: parseFloat(document.getElementById('local-interim-interval')?.value || '2'),
     };
 }
 
 function applyLocalAsrConfig(config) {
-    if (!config) return;
-    if (document.getElementById('local-asr-engine')) {
-        document.getElementById('local-asr-engine').value = config.engine || 'sensevoice';
-    }
-    if (document.getElementById('local-incremental-asr')) {
-        document.getElementById('local-incremental-asr').checked = config.incremental_asr ?? true;
-    }
-    if (document.getElementById('local-interim-interval')) {
-        document.getElementById('local-interim-interval').value = config.interim_interval ?? 2.0;
-    }
-    updateLocalAsrEngineHint();
+    const incremental = document.getElementById('local-incremental-asr');
+    const interval = document.getElementById('local-interim-interval');
+    if (incremental) incremental.checked = config.incremental_asr ?? true;
+    if (interval) interval.value = config.interim_interval ?? 2.0;
 }
 
 function getVadConfigFromForm() {
@@ -138,7 +135,7 @@ function getVadConfigFromForm() {
         min_speech_duration: parseFloat(document.getElementById('vad-min-speech-duration')?.value || '1'),
         max_speech_duration: parseFloat(document.getElementById('vad-max-speech-duration')?.value || '30'),
         silence_duration: parseFloat(document.getElementById('vad-silence-duration')?.value || '0.8'),
-        pre_speech_duration: parseFloat(document.getElementById('vad-pre-speech-duration')?.value || '0.2'),
+        pre_speech_duration: parseFloat(document.getElementById('vad-pre-speech-duration')?.value || '0.35'),
     };
 }
 
@@ -174,7 +171,7 @@ function resolveVadConfig(config = {}) {
         pre_speech_duration:
             vad.pre_speech_duration ??
             legacyLocalAsr.pre_speech_duration ??
-            0.2,
+            0.35,
     };
 }
 
@@ -199,41 +196,32 @@ function applyVadConfig(config) {
         document.getElementById('vad-silence-duration').value = vad.silence_duration ?? 0.8;
     }
     if (document.getElementById('vad-pre-speech-duration')) {
-        document.getElementById('vad-pre-speech-duration').value = vad.pre_speech_duration ?? 0.2;
+        document.getElementById('vad-pre-speech-duration').value = vad.pre_speech_duration ?? 0.35;
     }
 }
 
-function ensureLocalAsrBackendOption() {
-    const select = document.getElementById('asr-backend');
-    if (!select) return;
-    const t = window.i18n ? window.i18n.t : (key) => key;
-    let option = select.querySelector('option[value="local"]');
-    if (isLocalAsrUiEnabled()) {
-        if (!option) {
-            option = document.createElement('option');
-            option.value = 'local';
-            option.setAttribute('data-i18n', 'asr.local');
-            select.appendChild(option);
-        }
-        option.textContent = t('asr.local');
-    } else if (option) {
-        if (select.value === 'local') {
-            select.value = 'qwen_audio3';
-        }
-        option.remove();
-    }
+function normalizeAsrChoice(value, legacyEngine) {
+    if (value === 'local') return legacyEngine === 'qwen3-asr' ? 'local:qwen3-asr' : 'local:sensevoice';
+    if (value === 'soniox' || value === 'doubao_file') return 'qwen_audio3';
+    if (value === 'qwen3-asr-flash-realtime') return 'qwen';
+    return ASR_MODELS.has(value) ? value : '';
 }
 
-function sanitizeAsrBackendValue(value) {
-    let normalized = value || 'qwen_audio3';
-    // 已下线的后端自动迁移：qwen3-asr-flash-realtime 于 2026-10-10 由阿里云下线
-    if (normalized === 'qwen') {
-        normalized = 'qwen_audio3';
+function applyAsrChoices(config) {
+    const asr = config.asr || {};
+    const others = config.others_translation || {};
+    const engine = config.local_asr?.engine ?? config.LOCAL_ASR_ENGINE;
+    const self = asr.model ?? asr.preferred_backend ?? asr.asr_backend
+        ?? config.ASR_MODEL ?? config.ASR_BACKEND ?? config.PREFERRED_ASR_BACKEND;
+    savedAsrChoices.self = normalizeAsrChoice(self, engine);
+    savedAsrChoices.others = normalizeAsrChoice(
+        others.asr_model ?? others.asr_backend ?? config.OTHERS_ASR_MODEL ?? config.OTHERS_ASR_BACKEND, engine);
+    for (const lane of Object.keys(ASR_MODEL_SELECTORS)) {
+        delete pendingAsrChoices[lane];
+        delete asrSwitchErrors[lane];
+        if (asrSelect(lane)) asrSelect(lane).value = savedAsrChoices[lane];
     }
-    if (normalized === 'local' && !isLocalAsrUiEnabled()) {
-        return 'qwen_audio3';
-    }
-    return normalized;
+    renderLocalAsrStatus();
 }
 
 function applyOthersTranslationForm(ot) {
@@ -244,171 +232,201 @@ function applyOthersTranslationForm(ot) {
     }
 }
 
-const SCREEN_OCR_PRESETS = {
-    qwen: {
-        baseUrl: 'https://dashscope.aliyuncs.com/compatible-mode/v1',
-        model: 'qwen3.5-ocr',
-    },
-    openai: {
-        baseUrl: 'https://api.openai.com/v1',
-        model: 'gpt-4o-mini',
-    },
-};
+let spatialProviderPending = null;
+let spatialProviderStatusMs = 0;
+let restartConfigSync = null;
 
-function applyScreenTranslationForm(sc) {
-    if (!sc) return;
-    const langEl = document.getElementById('screen-target-language');
-    if (langEl) {
-        langEl.value = (sc.target_language || '').trim() || 'zh-CN';
-    }
-    const hotkeyEl = document.getElementById('screen-hotkey');
-    if (hotkeyEl && Object.prototype.hasOwnProperty.call(sc, 'hotkey')) {
-        hotkeyEl.value = sc.hotkey || '';
-    }
-    const urlEl = document.getElementById('screen-ocr-base-url');
-    if (urlEl && sc.ocr_base_url) {
-        urlEl.value = sc.ocr_base_url;
-    }
-    const modelEl = document.getElementById('screen-ocr-model');
-    if (modelEl && sc.ocr_model) {
-        // qwen-vl-ocr-latest 已被阿里云下线（404 Model not exist），存过的旧名字换成稳定版
-        modelEl.value = sc.ocr_model === 'qwen-vl-ocr-latest' ? 'qwen-vl-ocr' : sc.ocr_model;
+function applySpatialTranslationForm(config, fromServer = false) {
+    const input = document.getElementById('spatial-target-language');
+    const target = config.spatial?.target_language ?? config.SPATIAL_TARGET_LANGUAGE
+        ?? config.screen_translation?.target_language ?? config.SCREEN_TARGET_LANGUAGE;
+    if (input && target != null) input.value = target || 'zh-CN';
+    const spatial = config.spatial;
+    const provider = spatial?.ocr_provider ?? config.SPATIAL_OCR_PROVIDER ?? config.screen_translation?.ocr_provider;
+    if (!fromServer || spatialProviderPending === null) setSpatialOcrProviderForm(provider);
+    if (!fromServer) {
+        for (const [id, field, legacy] of [
+            ['screen-ocr-base-url', 'ocr_base_url', 'SCREEN_OCR_BASE_URL'],
+            ['screen-ocr-model', 'ocr_model', 'SCREEN_OCR_MODEL'],
+        ]) {
+            const fieldInput = document.getElementById(id);
+            const value = spatial?.[field] ?? config[legacy] ?? config.screen_translation?.[field];
+            if (fieldInput && typeof value === 'string') fieldInput.value = value;
+        }
     }
 }
 
-// effective=true：发给后端，按「API 配置」的模式取实际用的地址和模型；false：存浏览器，原样存兼容模式的框
-function getScreenTranslationConfigFromForm(effective = false) {
-    const plan = effective && window.GanlanApiMode ? window.GanlanApiMode.effective() : null;
+function setSpatialOcrProviderForm(provider) {
+    const select = document.getElementById('spatial-ocr-provider');
+    if (!select || !['cloud', 'local'].includes(provider) || select.value === provider) return false;
+    select.value = provider;
+    window.GanlanApiMode?.renderOcr();
+    return true;
+}
+
+function onSpatialOcrProviderChange(provider) {
+    spatialProviderPending = { provider };
+    onSettingChange(document.getElementById('spatial-ocr-provider'));
+}
+
+function getSpatialTranslationConfigFromForm(ocr) {
     return {
-        target_language: (document.getElementById('screen-target-language')?.value || '').trim() || 'zh-CN',
-        hotkey: (document.getElementById('screen-hotkey')?.value || '').trim(),
-        ocr_base_url: (plan ? plan.ocr.baseUrl : (document.getElementById('screen-ocr-base-url')?.value || '').trim())
-            || SCREEN_OCR_PRESETS.qwen.baseUrl,
-        ocr_model: (plan ? plan.ocr.model : (document.getElementById('screen-ocr-model')?.value || '').trim())
-            || SCREEN_OCR_PRESETS.qwen.model,
+        target_language: document.getElementById('spatial-target-language')?.value.trim() || 'zh-CN',
+        ocr_provider: window.GanlanApiMode?.ocrProvider() ?? 'cloud',
+        ocr_base_url: ocr?.baseUrl ?? document.getElementById('screen-ocr-base-url')?.value.trim(),
+        ocr_model: ocr?.model ?? document.getElementById('screen-ocr-model')?.value.trim(),
     };
 }
 
-function applyScreenOcrPreset(name) {
-    const preset = SCREEN_OCR_PRESETS[name];
-    if (!preset) return;
-    document.getElementById('screen-ocr-base-url').value = preset.baseUrl;
-    document.getElementById('screen-ocr-model').value = preset.model;
-    onSettingChange();
-}
-
-function getScreenOcrApiKey() {
-    // 1.1.2：按「API 配置」的模式取（百炼模式留空 = 后端用百炼 Key）
-    if (window.GanlanApiMode) return window.GanlanApiMode.effective().ocr.key;
-    return (document.getElementById('screen-ocr-api-key')?.value || '').trim();
-}
-
-function renderLocalAsrStatus(payload) {
-    const box = document.getElementById('local-asr-status');
-    const button = document.getElementById('local-asr-download-btn');
-    if (!box || !button) return;
+function renderLocalAsrStatus() {
     const t = window.i18n ? window.i18n.t : (key) => key;
-    const engine = document.getElementById('local-asr-engine')?.value || 'sensevoice';
-    const engineStatus = payload?.engines?.[engine];
-    localAsrStatus = payload?.download || localAsrStatus;
-
-    if (!payload || !engineStatus) {
-        box.textContent = t('hint.localAsrNotChecked');
-        button.disabled = false;
-        return;
-    }
-
-    if (localAsrStatus.running) {
-        box.textContent = `${t('status.downloading')}: ${localAsrStatus.status || ''}`;
-        button.disabled = true;
-        return;
-    }
-
-    if (engineStatus.ready) {
-        box.textContent = t('status.localAsrReady', { engine: engineStatus.display_name || engine });
-    } else {
-        const issues = [];
-        if (Array.isArray(engineStatus.runtime_issues) && engineStatus.runtime_issues.length) {
-            issues.push(`${t('label.dependencies')}: ${engineStatus.runtime_issues.join(', ')}`);
+    const download = localAsrPayload?.download;
+    const international = window.GanlanApiMode?.effective().international
+        ?? document.getElementById('use-international-endpoint')?.checked;
+    for (const lane of Object.keys(ASR_MODEL_SELECTORS)) {
+        const box = document.getElementById(lane + '-asr-model-status');
+        const button = document.getElementById(lane + '-asr-download-btn');
+        if (!box || !button) continue;
+        const model = chosenAsrModel(lane);
+        const engine = model.startsWith('local:') ? model.slice(6) : '';
+        const status = localAsrPayload?.engines?.[engine];
+        const error = download?.errors?.[engine] || status?.error;
+        let detail = '';
+        if (model === 'dashscope' && international) {
+            detail = t('asr.dashscopeInternationalFallback');
+        } else if (engine) {
+            if (download?.running && download.engine === engine) {
+                detail = download.percent == null
+                    ? t('status.downloading')
+                    : t('status.asrDownloadPercent', { percent: download.percent });
+            } else if (error) {
+                detail = t('msg.localAsrDownloadFailed') + ' — ' + error;
+            } else if (!isLocalAsrUiEnabled()) {
+                detail = t('msg.localAsrDisabledInBuild');
+            } else if (status?.ready) {
+                detail = t('status.localAsrReady', { engine: status.display_name || engine });
+            } else if (status?.runtime_issues?.length) {
+                detail = t('msg.localAsrNeedPythonDeps', { deps: status.runtime_issues.join(', ') });
+            } else {
+                detail = status ? t('hint.localAsrNeedsDownload') : t('hint.localAsrNotChecked');
+            }
         }
-        if (engineStatus.error) {
-            issues.push(engineStatus.error);
-        }
-        if (Array.isArray(engineStatus.missing) && engineStatus.missing.length) {
-            issues.push(t('hint.localAsrNeedsDownload'));
-        }
-        box.textContent = issues.length
-            ? issues.join(' | ')
-            : t('hint.localAsrNeedsDownload');
-        button.disabled = false;
+        const waiting = pendingAsrChoices[lane] ? t('status.asrWaitingForDownload') : '';
+        const message = [asrSwitchErrors[lane], detail, waiting].filter(Boolean).join(' · ');
+        box.hidden = !message;
+        if (box.textContent !== message) box.textContent = message;
+        box.dataset.state = error || asrSwitchErrors[lane] ? 'error' : status?.ready ? 'ready' : '';
+        button.hidden = !engine || !!status?.ready || !isLocalAsrUiEnabled();
+        button.disabled = !!download?.running;
+        setElementI18nText(button, error ? 'btn.retryAsrDownload' : 'btn.downloadLocalAsr', t);
     }
 }
 
 async function refreshLocalAsrStatus() {
-    if (!isLocalAsrUiEnabled()) return;
+    if (!isLocalAsrUiEnabled()) return null;
     try {
-        const response = await fetch(`${API_BASE}/local-asr/status`);
-        if (!response.ok) return;
-        const payload = await response.json();
-        renderLocalAsrStatus(payload);
+        const response = await fetch(API_BASE + '/local-asr/status');
+        if (!response.ok) return null;
+        localAsrPayload = await response.json();
+        renderLocalAsrStatus();
+        return localAsrPayload;
     } catch (error) {
-        console.warn('获取本地 ASR 状态失败:', error);
+        console.warn('Local ASR status failed:', error);
+        return null;
     }
 }
 
-async function downloadLocalAsrModels() {
+async function onAsrModelChange(lane) {
+    if (asrModelUpdating) return;
+    const select = asrSelect(lane);
     const t = window.i18n ? window.i18n.t : (key) => key;
-    if (!isLocalAsrUiEnabled()) return;
-    const localConfig = getLocalAsrConfigFromForm();
-    const button = document.getElementById('local-asr-download-btn');
-    if (button) {
-        button.disabled = true;
-    }
+    const choice = select.value;
+    const desiredModel = chosenAsrModel(lane);
+    if (autoSaveTimer) clearTimeout(autoSaveTimer);
+    delete pendingAsrChoices[lane];
+    delete asrSwitchErrors[lane];
+    asrModelUpdating = true;
+    for (const route of Object.keys(ASR_MODEL_SELECTORS)) asrSelect(route).disabled = true;
     try {
-        const response = await fetch(`${API_BASE}/local-asr/download`, {
+        if (desiredModel.startsWith('local:')) {
+            pendingAsrChoices[lane] = desiredModel;
+            const payload = await refreshLocalAsrStatus();
+            if (!payload?.engines?.[desiredModel.slice(6)]?.ready
+                || (lane === 'others' && !choice && pendingAsrChoices.self)) return;
+            delete pendingAsrChoices[lane];
+        }
+        asrSwitchErrors[lane] = t('status.asrSwitching');
+        renderLocalAsrStatus();
+        if (await saveConfig(true)) {
+            savedAsrChoices[lane] = choice;
+            delete asrSwitchErrors[lane];
+            touchMainPanelUserEditedAt();
+            saveConfigToLocalStorage();
+        } else {
+            select.value = savedAsrChoices[lane];
+            asrSwitchErrors[lane] = lastAsrSaveError || t('msg.saveConfigFailed');
+        }
+    } finally {
+        asrModelUpdating = false;
+        for (const route of Object.keys(ASR_MODEL_SELECTORS)) asrSelect(route).disabled = false;
+        updateAsrOptionsForInternational(window.GanlanApiMode?.effective().international
+            ?? document.getElementById('use-international-endpoint')?.checked);
+        window.GanlanApiMode?.syncAsrPanels();
+        applyAsrBackendLocks();
+        updateDashscopeKeyFieldState();
+        if (lane === 'self' && !pendingAsrChoices.self && pendingAsrChoices.others && !asrSelect('others').value) {
+            await onAsrModelChange('others');
+        }
+    }
+}
+
+async function downloadLocalAsrModels(lane) {
+    const t = window.i18n ? window.i18n.t : (key) => key;
+    const engine = chosenAsrModel(lane).slice(6);
+    const button = document.getElementById(lane + '-asr-download-btn');
+    if (!isLocalAsrUiEnabled() || !engine) return;
+    button.disabled = true;
+    try {
+        const response = await fetch(API_BASE + '/local-asr/download', {
             method: 'POST',
-            headers: {
-                'Content-Type': 'application/json',
-            },
-            body: JSON.stringify({
-                engine: localConfig.engine,
-            }),
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ engine }),
         });
         const result = await response.json();
-        if (!response.ok || !result.success) {
-            throw new Error(result.message || 'download failed');
-        }
+        if (!response.ok || !result.success) throw new Error(result.message || t('msg.localAsrDownloadFailed'));
         showMessage(t('msg.localAsrDownloadStarted'), 'success');
-        await refreshLocalAsrStatus();
+        await pollLocalAsrStatus();
     } catch (error) {
-        console.error('下载本地 ASR 失败:', error);
-        showMessage(t('msg.localAsrDownloadFailed') + ': ' + error.message, 'error');
-        if (button) {
-            button.disabled = false;
-        }
+        showMessage(t('msg.localAsrDownloadFailed') + ' — ' + error.message, 'error');
+        await refreshLocalAsrStatus();
+    } finally {
+        renderLocalAsrStatus();
     }
+}
+
+async function pollLocalAsrStatus() {
+    if (!localAsrPayload?.download?.running
+        && !Object.keys(ASR_MODEL_SELECTORS).some(lane => chosenAsrModel(lane).startsWith('local:'))) return;
+    const payload = await refreshLocalAsrStatus();
+    const readyLane = Object.keys(ASR_MODEL_SELECTORS).find(lane =>
+        pendingAsrChoices[lane] && payload?.engines?.[pendingAsrChoices[lane].slice(6)]?.ready
+        && (lane === 'self' || asrSelect(lane).value || !pendingAsrChoices.self));
+    if (readyLane && !asrModelUpdating) await onAsrModelChange(readyLane);
 }
 
 function updateLocalAsrUiVisibility() {
     const card = document.getElementById('local-asr-card');
-    if (!card) return;
-    ensureLocalAsrBackendOption();
-    if (isLocalAsrUiEnabled()) {
-        card.style.display = 'block';
-        updateLocalAsrEngineHint();
-        void refreshLocalAsrStatus();
-    } else {
-        card.style.display = 'none';
+    if (card) card.style.display = isLocalAsrUiEnabled() ? 'block' : 'none';
+    for (const lane of Object.keys(ASR_MODEL_SELECTORS)) {
+        asrSelect(lane)?.querySelectorAll('option[value^="local:"]').forEach(option => {
+            option.disabled = !isLocalAsrUiEnabled();
+        });
     }
+    void pollLocalAsrStatus();
 }
 
 function onLocalAsrSettingChange(changedElement = null) {
-    if (!isLocalAsrUiEnabled()) return;
-    if (changedElement && changedElement.id === 'local-asr-engine') {
-        updateLocalAsrEngineHint();
-        void refreshLocalAsrStatus();
-    }
-    onSettingChange(changedElement);
+    if (isLocalAsrUiEnabled()) onSettingChange(changedElement);
 }
 
 async function loadServerFeatures() {
@@ -747,13 +765,117 @@ function getEffectiveLLMApiKeyForCurrentMode() {
     return (document.getElementById('llm-api-key')?.value || '').trim();
 }
 
+function getApiKeyUpdate(inputId, value = document.getElementById(inputId)?.value.trim()) {
+    // JSON 会省略 undefined；只有用户主动清空的输入才发送空字符串。
+    return value || (clearedApiKeyInputs.has(inputId) && document.getElementById(inputId) ? '' : undefined);
+}
+
+function getRuntimeApiKeyUpdates(plan = window.GanlanApiMode?.effective()) {
+    const dashscopeInput = plan?.asrRealtime ? 'custom-api-key' : 'dashscope-api-key';
+    const llmInput = plan?.mode === 'bailian' ? 'dashscope-api-key' : 'llm-api-key';
+    return {
+        dashscope: getApiKeyUpdate(dashscopeInput, plan?.asrDashscopeKey),
+        llm: getApiKeyUpdate(llmInput, plan?.llm.key),
+        screen_ocr: window.GanlanApiMode?.ocrKeyUpdate(),
+    };
+}
+
 /**
- * 翻译只剩大模型（隐藏的 translation-api-type 只有 openrouter）。存的 api_type 只决定「流式翻译模式」勾不勾：
- * 明确存成 openrouter（非流式）才不勾，其余（openrouter_streaming、没存、以前的 DeepL 混合等）都是流式。
- * 以前这里两种都勾上，取消勾选后一刷新又勾回去了。
+ * 旧云端设置未保存独立的流式开关时，从 api_type 恢复它。
  */
 function isStreamingStoredApiType(apiType) {
     return apiType !== 'openrouter';
+}
+
+function getLocalTranslationConfigFromForm() {
+    return {
+        model: document.getElementById('local-translation-model')?.value || 'qwen2.5-3b',
+        custom_path: document.getElementById('local-translation-custom-path')?.value.trim() || '',
+    };
+}
+
+function applyLocalTranslationConfig(config = {}, cloudStreaming = true) {
+    const translation = config.translation || {};
+    const local = config.local_translation || {};
+    const backend = document.getElementById('translation-api-type');
+    backend.value = translation.api_type === 'local_llm' ? 'local_llm' : 'openrouter';
+    if (backend.value !== 'local_llm' || typeof translation.cloud_streaming_mode === 'boolean') {
+        document.getElementById('openrouter-streaming-mode').checked =
+            translation.cloud_streaming_mode ?? cloudStreaming;
+    }
+    const model = document.getElementById('local-translation-model');
+    const path = document.getElementById('local-translation-custom-path');
+    if (model) model.value = local.model || 'qwen2.5-3b';
+    if (path) path.value = local.custom_path || '';
+    renderLocalTranslationStatus();
+}
+
+let localTranslationStatus = null;
+let localTranslationStatusPending = false;
+
+function renderLocalTranslationStatus() {
+    const panel = document.getElementById('local-translation-panel');
+    if (!panel) return;
+    const local = document.getElementById('translation-api-type').value === 'local_llm';
+    panel.hidden = !local;
+    if (!local) return;
+    const { model } = getLocalTranslationConfigFromForm();
+    const custom = model === 'custom';
+    document.getElementById('local-translation-custom-group').hidden = !custom;
+    const entry = localTranslationStatus?.models?.[model];
+    const download = localTranslationStatus?.download;
+    const downloading = download?.running && download.model === model;
+    const failed = download?.error && download.model === model && !entry?.ready;
+    const status = document.getElementById('local-translation-status');
+    const progress = document.getElementById('local-translation-progress');
+    const button = document.getElementById('local-translation-download');
+    const key = downloading ? 'downloading' : failed ? 'downloadFailed' : entry?.ready ? 'ready'
+        : entry?.cached ? 'runtimeMissing' : custom ? 'customMissing' : 'missing';
+    status.textContent = window.i18n.t('localTranslation.' + key);
+    progress.setAttribute('aria-label', window.i18n.t('localTranslation.downloading'));
+    progress.hidden = !downloading;
+    if (downloading && download.percent != null) progress.value = download.percent;
+    else progress.removeAttribute('value');
+    button.hidden = custom || !!entry?.cached;
+    button.disabled = !!download?.running;
+}
+
+async function refreshLocalTranslationStatus() {
+    if (document.getElementById('translation-api-type')?.value !== 'local_llm' || localTranslationStatusPending) return;
+    localTranslationStatusPending = true;
+    try {
+        const response = await fetch(`${API_BASE}/local-translation/status`);
+        if (response.ok) localTranslationStatus = await response.json();
+    } catch (error) {
+        console.warn('Local translation status unavailable', error);
+    } finally {
+        localTranslationStatusPending = false;
+        renderLocalTranslationStatus();
+    }
+}
+
+function onLocalTranslationChange() {
+    renderLocalTranslationStatus();
+    onSettingChange();
+}
+
+async function downloadLocalTranslationModel() {
+    const button = document.getElementById('local-translation-download');
+    button.disabled = true;
+    try {
+        const response = await fetch(`${API_BASE}/local-translation/download`, {
+            method: 'POST', headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ model: getLocalTranslationConfigFromForm().model }),
+        });
+        if (!response.ok) throw new Error('Download request failed');
+        const result = await response.json();
+        localTranslationStatus = { ...localTranslationStatus, download: result.download };
+        renderLocalTranslationStatus();
+        await refreshLocalTranslationStatus();
+    } catch {
+        showMessage(window.i18n.t('localTranslation.downloadFailed'), 'error');
+        button.disabled = false;
+    }
 }
 
 function updateLLMStreamingPromoState() {
@@ -827,9 +949,11 @@ function updateOpenRouterStreamingUi() {
     const streamingMode = document.getElementById('openrouter-streaming-mode');
     if (!streamingModeGroup || !streamingMode) return;
 
-    streamingModeGroup.style.display = 'block';
+    const local = document.getElementById('translation-api-type')?.value === 'local_llm';
+    streamingModeGroup.style.display = local ? 'none' : 'block';
     streamingModeGroup.classList.remove('hidden');
-    streamingMode.disabled = false;
+    streamingMode.disabled = local;
+    renderLocalTranslationStatus();
     updateLLMStreamingPromoState();
 }
 
@@ -841,10 +965,10 @@ function isUsingLLMStreamingTranslation() {
 
 /** Qwen ASR / Qwen-Audio-3.0 / Fun-ASR / Qwen-MT 依赖 DashScope Key，其余场景不校验 */
 function currentConfigRequiresDashscopeKey() {
-    const asrBackend = document.getElementById('asr-backend')?.value;
+    const asrBackends = [chosenAsrModel('self'), chosenAsrModel('others')];
     const enableTranslation = document.getElementById('enable-translation')?.checked ?? false;
     const translationApiType = document.getElementById('translation-api-type')?.value ?? '';
-    const byAsr = asrBackend === 'qwen' || asrBackend === 'qwen_audio3' || asrBackend === 'dashscope';
+    const byAsr = asrBackends.some(model => CLOUD_DASHSCOPE_ASR.has(model));
     const byTranslation = enableTranslation && translationApiType === 'qwen_mt';
     return byAsr || byTranslation;
 }
@@ -1391,12 +1515,79 @@ function getQuickLanguageSettingsForPanel() {
         languages,
     };
 }
+function setupVrLexicon() {
+    const stats = document.getElementById('vr-lexicon-stats');
+    const fileInput = document.getElementById('vr-lexicon-file');
+    const importButton = document.getElementById('vr-lexicon-import');
+    const clearButton = document.getElementById('vr-lexicon-clear');
+    if (!window.i18n?.t || !stats || !fileInput || !importButton || !clearButton) return;
+
+    const t = (key, params) => window.i18n.t(`vrLexicon.${key}`, params);
+    let counts = null;
+    let statsError = false;
+    let importing = false;
+    function renderStats() {
+        stats.textContent = importing ? t('importing') : counts
+            ? t('stats', { imported: counts.sogou_count, learned: counts.user_count })
+            : t(statsError ? 'statsError' : 'loading');
+    }
+
+    async function update(action, options) {
+        importButton.disabled = clearButton.disabled = true;
+        importing = action === 'import';
+        renderStats();
+        try {
+            const response = await fetch(`/api/vr/lexicon/${action}`, options);
+            if (!response.ok) {
+                showMessage(t(response.status === 413 ? 'tooLarge' : `${action}Error`), 'error');
+                if (action === 'stats') statsError = true;
+                return;
+            }
+            counts = await response.json();
+            if (action === 'import') {
+                showMessage(t('imported', { count: counts.imported, format: counts.format }), 'success');
+            }
+            if (action === 'clear') showMessage(t('cleared'), 'success');
+        } catch {
+            if (action === 'stats') statsError = true;
+            showMessage(t(`${action}Error`), 'error');
+        } finally {
+            importing = false;
+            renderStats();
+            importButton.disabled = clearButton.disabled = false;
+        }
+    }
+
+    importButton.addEventListener('click', () => fileInput.click());
+    fileInput.addEventListener('change', () => {
+        const file = fileInput.files[0];
+        fileInput.value = '';
+        if (!file) return;
+        if (file.size > 32 * 1024 * 1024) {
+            showMessage(t('tooLarge'), 'error');
+            return;
+        }
+        const body = new FormData();
+        body.append('file', file);
+        void update('import', { method: 'POST', body });
+    });
+    clearButton.addEventListener('click', async () => {
+        if (await glConfirm({ title: t('clear'), message: t('confirmClear'), danger: true })) {
+            void update('clear', { method: 'POST' });
+        }
+    });
+    document.addEventListener('i18n:languageChanged', renderStats);
+    renderStats();
+    void update('stats');
+}
+
 // 页面加载完成后初始化
 document.addEventListener('DOMContentLoaded', async function () {
     // 先初始化 i18n 系统
     if (window.i18n) {
         window.i18n.initI18n();
     }
+    setupVrLexicon();
     applyDisplayMode(currentDisplayMode);
 
     const toastArea = document.getElementById('toast-area');
@@ -1426,18 +1617,31 @@ document.addEventListener('DOMContentLoaded', async function () {
         targetLangInput.addEventListener('input', updateFuriganaVisibility);
     }
 
+    loadPanelFloatingModeSetting();
+    loadQuickLanguageSettings();
     const hadSavedConfig = !!localStorage.getItem(CONFIG_STORAGE_KEY);
     loadConfigFromLocalStorage();
     if (hadSavedConfig) {
+        loadAPIKeys();
         await reconcileMainConfigWithServerAtStartup();
     } else {
         await loadConfigFromServer();
     }
+    try {
+        await fetch(`${API_BASE}/toggles`, {
+            method: 'POST',
+            headers: {'Content-Type': 'application/json'},
+            body: JSON.stringify({
+                api_keys: getRuntimeApiKeyUpdates(),
+                panel_options: getUnifiedPanelOptions(),
+            }),
+        });
+    } catch (error) {
+        console.warn('Translation service startup failed:', error);
+    }
 
-    loadPanelFloatingModeSetting();
-    loadQuickLanguageSettings();
+    setupHomeControls();
     loadVrcxBridgeUiPreference();
-    loadAPIKeys();
     if (window.GanlanApiMode) window.GanlanApiMode.onConfigReady();
     initializeCollapsibleStates();
     setupSecretVisibilityToggles();
@@ -1461,11 +1665,8 @@ document.addEventListener('DOMContentLoaded', async function () {
     setInterval(updateStatus, 2000);
     setInterval(updateIpcStatus, 2500);
     setInterval(refreshVrcxBridgeStatus, 5000);
-    setInterval(() => {
-        if (isLocalAsrUiEnabled()) {
-            void refreshLocalAsrStatus();
-        }
-    }, 3000);
+    setInterval(() => { void pollLocalAsrStatus(); }, 2000);
+    setInterval(() => { void refreshLocalTranslationStatus(); }, 2000);
 
     // 显示配置保存提示
     showConfigStorageInfo();
@@ -1479,8 +1680,9 @@ document.addEventListener('DOMContentLoaded', async function () {
 document.addEventListener('i18n:languageChanged', function () {
     const useInternational = document.getElementById('use-international-endpoint')?.checked ?? false;
     updateAsrOptionsForInternational(useInternational);
-    updateLocalAsrEngineHint();
+    renderLocalAsrStatus();
     updateLocalAsrUiVisibility();
+    renderLocalTranslationStatus();
     renderLanguageComboMenus();
     refreshLanguageComboClearLabels();
     refreshMicDevices(true);
@@ -1529,6 +1731,93 @@ function resolveDefaultMicDisplayName(devices, defaultId, defaultNameApi) {
 
 // 设置麦克风下拉框的值。页面加载时先读配置、后拉设备列表，列表还没回来时
 // 先放一个占位选项，不然选好的麦克风会被清成「系统默认」
+function updateMicGainReadout(slider) {
+    const readout = document.getElementById('mic-gain-db-value');
+    if (readout) readout.textContent = `+${slider.value} dB`;
+}
+
+let micLevelTimer = null;
+let micLevelRequest = null;
+
+function renderMicLevel(snapshot) {
+    const fill = document.getElementById('mic-level-bar-fill');
+    const readout = document.getElementById('mic-level-readout');
+    if (!fill || !readout) return;
+
+    const active = snapshot?.active === true;
+    const percent = active ? Math.round(Math.max(0, Math.min(1, snapshot.level)) * 100) : 0;
+    fill.style.width = `${percent}%`;
+    fill.style.backgroundColor = active && snapshot.clipped ? '#B45309' : '';
+    document.getElementById('mic-level-bar').setAttribute('aria-valuenow', String(percent));
+
+    if (active) {
+        const gain = snapshot.gain_db;
+        const agc = document.getElementById('mic-auto-gain')?.checked ? 'AGC ' : '';
+        readout.removeAttribute('data-i18n');
+        readout.textContent = `${percent}% · ${agc}${gain >= 0 ? '+' : ''}${gain.toFixed(1)} dB`;
+    } else {
+        const t = window.i18n ? window.i18n.t : (key) => key;
+        setElementI18nText(readout, 'micLevel.idle', t);
+    }
+}
+
+async function pollMicLevel() {
+    if (micLevelRequest) return;
+    const request = new AbortController();
+    micLevelRequest = request;
+    try {
+        const response = await fetch(`${API_BASE}/audio/mic-level`, {
+            signal: request.signal,
+            cache: 'no-store',
+        });
+        const snapshot = response.ok ? await response.json() : null;
+        if (!request.signal.aborted) renderMicLevel(snapshot);
+    } catch {
+        if (!request.signal.aborted) renderMicLevel();
+    } finally {
+        if (micLevelRequest === request) micLevelRequest = null;
+    }
+}
+
+function syncMicLevelPolling() {
+    const page = document.getElementById('page-translate');
+    if (!document.hidden && page && !page.hidden && lastModeStatus.self === 'running') {
+        if (micLevelTimer === null) {
+            micLevelTimer = setInterval(pollMicLevel, 180);
+            void pollMicLevel();
+        }
+        return;
+    }
+
+    if (micLevelTimer !== null) {
+        clearInterval(micLevelTimer);
+        micLevelTimer = null;
+        micLevelRequest?.abort();
+        micLevelRequest = null;
+        renderMicLevel();
+    }
+}
+
+document.addEventListener('visibilitychange', syncMicLevelPolling);
+document.addEventListener('ganlan:page', syncMicLevelPolling);
+
+function applyMicGainConfig(config = {}) {
+    const autoGain = document.getElementById('mic-auto-gain');
+    if (autoGain) autoGain.checked = config.mic_auto_gain ?? true;
+    const slider = document.getElementById('mic-gain-db');
+    if (slider) {
+        slider.value = config.mic_gain_db ?? 0;
+        updateMicGainReadout(slider);
+    }
+}
+
+function getMicGainConfigFromForm() {
+    return {
+        mic_auto_gain: document.getElementById('mic-auto-gain')?.checked ?? true,
+        mic_gain_db: Number(document.getElementById('mic-gain-db')?.value ?? 0),
+    };
+}
+
 function setMicDeviceSelectValue(micSelect, value) {
     const id = value ? String(value) : '';
     if (id && !Array.from(micSelect.options).some((o) => o.value === id)) {
@@ -1677,8 +1966,9 @@ function migrateLegacyBrowserKeys() {
 
     const templateKey = (localStorage.getItem(`${LEGACY_LLM_TEMPLATE_STORAGE_PREFIX}key_custom1`) || '').trim();
     if (templateKey) {
-        document.getElementById('llm-api-key').value = templateKey;
-        persistSecretInputValue('llm-api-key');
+        const input = document.getElementById('llm-api-key');
+        if (input) input.value = templateKey;
+        localStorage.setItem('llm_api_key', templateKey);
     }
     const templateExtraBody = localStorage.getItem(`${LEGACY_LLM_TEMPLATE_STORAGE_PREFIX}extrabody_custom1`);
     if (templateExtraBody !== null) {
@@ -1691,15 +1981,14 @@ function migrateLegacyBrowserKeys() {
 
 // 从localStorage加载API Keys
 function loadAPIKeys() {
-    const dashscopeKey = localStorage.getItem('dashscope_api_key');
-    const llmKey = localStorage.getItem('llm_api_key');
+    const keyInputIds = ['dashscope-api-key', 'llm-api-key'];
     const useInternational = localStorage.getItem('use_international_endpoint') === 'true';
 
-    if (dashscopeKey) document.getElementById('dashscope-api-key').value = dashscopeKey;
-    if (llmKey) document.getElementById('llm-api-key').value = llmKey;
-
-    const screenOcrKey = localStorage.getItem('screen_ocr_api_key');
-    if (screenOcrKey) document.getElementById('screen-ocr-api-key').value = screenOcrKey;
+    keyInputIds.forEach((id) => {
+        const input = document.getElementById(id);
+        const key = localStorage.getItem(id.replace(/-/g, '_'));
+        if (input && key) input.value = key;
+    });
 
     if (migrateLegacyBrowserKeys()) saveConfigToLocalStorage();
 
@@ -1711,13 +2000,14 @@ function loadAPIKeys() {
     // 「API 配置」卡和里面各项折不折叠由 api-mode.js 的 onConfigReady 决定（填好的折叠，没填的展开）
 
     // 添加API Key change事件监听
-    document.getElementById('dashscope-api-key').addEventListener('input', saveAPIKey);
-    document.getElementById('llm-api-key').addEventListener('input', saveAPIKey);
-    document.getElementById('screen-ocr-api-key').addEventListener('input', saveAPIKey);
+    [...keyInputIds, 'custom-api-key'].forEach((id) => {
+        document.getElementById(id)?.addEventListener('input', saveAPIKey);
+    });
 
     ['llm-base-url', 'llm-model', 'openai-compat-extra-body-json'].forEach((inputId) => {
         document.getElementById(inputId)?.addEventListener('input', (event) => onSettingChange(event.target));
     });
+    return keyInputIds.some((id) => localStorage.getItem(id.replace(/-/g, '_'))?.trim());
 }
 
 // 处理国际版端点开关变化
@@ -1736,49 +2026,29 @@ function handleInternationalEndpointChange(event) {
 
 // 根据国际版设置更新 ASR 选项
 function updateAsrOptionsForInternational(useInternational) {
-    const asrBackendSelect = document.getElementById('asr-backend');
-    const dashscopeOption = asrBackendSelect.querySelector('option[value="dashscope"]');
     const t = window.i18n ? window.i18n.t : (key) => key;
-
-    if (useInternational) {
-        // 国际版：禁用 Fun-ASR 选项
-        if (dashscopeOption) {
-            dashscopeOption.disabled = true;
-            dashscopeOption.textContent = t('asr.dashscopeDisabled');
-        }
-
-        // 如果当前选中的是 dashscope，自动切换到 qwen_audio3
-        if (asrBackendSelect.value === 'dashscope') {
-            asrBackendSelect.value = 'qwen_audio3';
-            onSettingChange();
-        }
-    } else {
-        // 中国大陆版：启用 Fun-ASR 选项
-        if (dashscopeOption) {
-            dashscopeOption.disabled = false;
-            dashscopeOption.textContent = t('asr.dashscope');
-        }
+    for (const lane of Object.keys(ASR_MODEL_SELECTORS)) {
+        const option = asrSelect(lane)?.querySelector('option[value="dashscope"]');
+        if (!option) continue;
+        option.disabled = !!useInternational;
+        setElementI18nText(option, useInternational ? 'asr.dashscopeDisabled' : 'asr.dashscope', t);
     }
+    renderLocalAsrStatus();
 }
 
 function applyAsrBackendLocks() {
     const asrBackendSelect = document.getElementById('asr-backend');
-    const micControlToggle = document.getElementById('enable-mic-control');
     const partialResultsToggle = document.getElementById('show-partial-results');
     const enableTranslationToggle = document.getElementById('enable-translation');
     const translationApiSelect = document.getElementById('translation-api-type');
     const streamingModeToggle = document.getElementById('openrouter-streaming-mode');
-    if (!asrBackendSelect || !micControlToggle || !partialResultsToggle || !enableTranslationToggle || !translationApiSelect || !streamingModeToggle) {
+    if (!asrBackendSelect || !partialResultsToggle || !enableTranslationToggle || !translationApiSelect || !streamingModeToggle) {
         return;
     }
 
     const isStreamingTranslation = enableTranslationToggle.checked
         && translationApiSelect.value === 'openrouter'
         && streamingModeToggle.checked;
-
-    // 固定开启：VRChat 麦克风没开时不跑自我识别（后端也固定开启）
-    micControlToggle.checked = true;
-    micControlToggle.disabled = true;
 
     if (isStreamingTranslation) {
         partialResultsToggle.checked = false;
@@ -1788,19 +2058,82 @@ function applyAsrBackendLocks() {
     }
     // 1.1.2 整理：流式翻译开着时「显示部分结果」反正用不了，整行藏起来，不再显示一个灰掉的勾
     document.getElementById('fg-show-partial-results')?.classList.toggle('hidden', partialResultsToggle.disabled);
+    renderSelfConfirmAvailability();
 }
 
 // 保存API Key到localStorage
 function saveAPIKey(event) {
-    persistSecretInputValue(event.target.id);
+    const { id, value } = event.target;
+    if (value.trim()) clearedApiKeyInputs.delete(id);
+    else clearedApiKeyInputs.add(id);
+    // 自定义识别的 Key 随 custom_api 配置保存在浏览器中。
+    if (id !== 'custom-api-key') persistSecretInputValue(id);
 
-    if (event.target.id === 'llm-api-key') {
-        runtimeCredentialStatus.llm.api_key_set = !!event.target.value.trim();
+    if (id === 'llm-api-key') {
+        runtimeCredentialStatus.llm.api_key_set = !!value.trim();
     }
 
     // 触发配置自动保存
     onSettingChange(event.target);
 }
+
+
+function applySelfCorrectionSettings(translation = {}) {
+    const mode = translation.self_correction_mode;
+    document.getElementById('self-correction-mode').value =
+        ['off', 'rules', 'rules_llm'].includes(mode) ? mode : 'off';
+    document.getElementById('self-asr-glossary-fix-enabled').checked =
+        translation.self_asr_glossary_fix_enabled === true;
+    document.getElementById('self-confirm-before-send').checked = translation.self_confirm_before_send === true;
+    renderSelfConfirmAvailability();
+}
+
+function getSelfCorrectionSettings() {
+    return {
+        self_correction_mode: document.getElementById('self-correction-mode').value,
+        self_asr_glossary_fix_enabled: document.getElementById('self-asr-glossary-fix-enabled').checked,
+        self_confirm_before_send: document.getElementById('self-confirm-before-send').checked,
+    };
+}
+
+let selfConfirmBusy = false;
+let selfConfirmSupported = true;
+let selfConfirmStatusMs = 0;
+
+function renderSelfConfirmAvailability() {
+    const input = document.getElementById('self-confirm-before-send');
+    if (!input) return;
+    const unavailable = !selfConfirmSupported || document.getElementById('asr-backend')?.value === 'custom_audio';
+    input.disabled = selfConfirmBusy || (unavailable && !input.checked);
+    document.getElementById('self-confirm-unsupported')?.classList.toggle('hidden', !unavailable);
+}
+
+async function changeSelfConfirmMode(input) {
+    if (selfConfirmBusy) return;
+    const enabled = input.checked;
+    selfConfirmBusy = true;
+    renderSelfConfirmAvailability();
+    const t = window.i18n ? window.i18n.t : (key) => key;
+    try {
+        const response = await fetch(`${API_BASE}/self-confirm/mode`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ enabled }),
+        });
+        const result = await response.json();
+        if (!response.ok) throw new Error(result.message === 'unsupported' ? 'confirm.unsupported' : 'confirm.error');
+        selfConfirmStatusMs = Number(result.config_applied_at_ms) || 0;
+        saveConfigToLocalStorage();
+    } catch (error) {
+        input.checked = !enabled;
+        showMessage(t(error.message === 'confirm.unsupported' ? error.message : 'confirm.error'), 'error');
+    } finally {
+        selfConfirmBusy = false;
+        renderSelfConfirmAvailability();
+        void updateStatus();
+    }
+}
+
 
 // 从 localStorage 加载配置
 function loadConfigFromLocalStorage() {
@@ -1809,6 +2142,8 @@ function loadConfigFromLocalStorage() {
 
         if (savedConfig) {
             const config = JSON.parse(savedConfig);
+            loadOverlayPreferences(config);
+            lastModeToggles = {...DEFAULT_MODE_TOGGLES, ...config.toggles};
 
             // 填充表单
             if (config.translation) {
@@ -1816,13 +2151,12 @@ function loadConfigFromLocalStorage() {
                 document.getElementById('target-language').value = config.translation.target_language || 'ja';
                 document.getElementById('secondary-target-language').value = config.translation.secondary_target_language || '';
                 document.getElementById('fallback-language').value = config.translation.fallback_language || '';
-                document.getElementById('translation-api-type').value = 'openrouter';
-                document.getElementById('openrouter-streaming-mode').checked =
-                    isStreamingStoredApiType(config.translation.api_type);
-                document.getElementById('openrouter-streaming-mode').disabled = false;
+                applyLocalTranslationConfig(config, isStreamingStoredApiType(config.translation.api_type));
                 document.getElementById('llm-base-url').value = config.translation.llm_base_url || '';
                 document.getElementById('llm-model').value = config.translation.llm_model || '';
                 document.getElementById('openai-compat-extra-body-json').value = config.translation.openai_compat_extra_body_json || '';
+                document.getElementById('llm-temperature').value = config.translation.llm_translation_temperature ?? 0.2;
+                document.getElementById('translation-context-size').value = config.translation.translation_context_size ?? 6;
                 document.getElementById('llm-translation-formality').value =
                     sanitizeLLMTranslationFormality(config.translation.llm_translation_formality);
                 document.getElementById('llm-translation-style').value =
@@ -1831,6 +2165,7 @@ function loadConfigFromLocalStorage() {
                     resolveLLMParallelFastestModeFromStoredTranslation(config.translation)
                 );
                 applySourceLanguageInputFromStored(config.translation.source_language ?? 'auto');
+                applySelfCorrectionSettings(config.translation);
                 document.getElementById('show-partial-results').checked = config.translation.show_partial_results ?? false;
                 document.getElementById('enable-furigana').checked = config.translation.enable_furigana ?? false;
                 document.getElementById('enable-pinyin').checked = config.translation.enable_pinyin ?? false;
@@ -1868,8 +2203,10 @@ function loadConfigFromLocalStorage() {
                 }
             }
 
+            applyMicGainConfig(config.mic_control);
             if (config.mic_control) {
-                document.getElementById('enable-mic-control').checked = config.mic_control.enable_mic_control ?? false;
+                document.getElementById('enable-mic-control').checked =
+                    config.mic_control.sync_vrc_mic_state ?? config.mic_control.enable_mic_control ?? false;
                 document.getElementById('mute-delay').value = config.mic_control.mute_delay_seconds || 0.2;
                 document.getElementById('enable-double-mute-clear').checked = config.mic_control.enable_double_mute_clear ?? true;
 
@@ -1880,7 +2217,7 @@ function loadConfigFromLocalStorage() {
             applyVrchatMicSettingsToForm(config);
 
             if (config.asr) {
-                document.getElementById('asr-backend').value = sanitizeAsrBackendValue(config.asr.preferred_backend || 'qwen_audio3');
+                applyAsrChoices(config);
                 document.getElementById('enable-hot-words').checked = config.asr.enable_hot_words ?? true;
                 const qwenAudio3Model = document.getElementById('qwen-audio3-model');
                 if (qwenAudio3Model) {
@@ -1919,6 +2256,7 @@ function loadConfigFromLocalStorage() {
             applyAutoLanguageDetectorIfNeeded();
 
             if (config.panel) {
+                document.getElementById('desktop-snip-hotkey').value = config.panel?.desktop_snip_hotkey || 'Alt+Shift+Q';
                 document.getElementById('panel-width').value = config.panel.width || 600;
                 getNormalizedPanelWidth();
             }
@@ -1976,8 +2314,12 @@ function loadConfigFromLocalStorage() {
             if (config.others_translation) {
                 applyOthersTranslationForm(config.others_translation);
             }
-            if (config.screen_translation) {
-                applyScreenTranslationForm(config.screen_translation);
+            applySpatialTranslationForm(config);
+            if ('SCREEN_TARGET_LANGUAGE' in config || 'screen_translation' in config) {
+                config.spatial = getSpatialTranslationConfigFromForm();
+                delete config.SCREEN_TARGET_LANGUAGE;
+                delete config.screen_translation;
+                localStorage.setItem(CONFIG_STORAGE_KEY, JSON.stringify(config));
             }
             applyDisplayMode(config.display?.mode);
 
@@ -2020,12 +2362,14 @@ function loadConfigFromLocalStorage() {
 
 // 加载前端默认配置（不依赖服务器）
 function loadDefaultConfig() {
+    applySpatialTranslationForm({ spatial: { target_language: 'zh-CN' } });
+    applySelfCorrectionSettings();
     // 翻译配置
     document.getElementById('enable-translation').checked = true;
     document.getElementById('target-language').value = 'ja';
     document.getElementById('secondary-target-language').value = '';
     document.getElementById('fallback-language').value = 'en';
-    document.getElementById('translation-api-type').value = 'openrouter';
+    applyLocalTranslationConfig();
     applySourceLanguageInputFromStored('auto');
     document.getElementById('show-partial-results').checked = false;
     document.getElementById('enable-furigana').checked = false;
@@ -2042,6 +2386,9 @@ function loadDefaultConfig() {
     setLLMParallelFastestModeSelect('off');
     document.getElementById('llm-base-url').value = '';
     document.getElementById('llm-model').value = '';
+    document.getElementById('llm-temperature').value = 0.2;
+    document.getElementById('translation-context-size').value = 6;
+    document.getElementById('desktop-snip-hotkey').value = 'Alt+Shift+Q';
     document.getElementById('llm-translation-formality').value = DEFAULT_LLM_TRANSLATION_FORMALITY;
     document.getElementById('llm-translation-style').value = DEFAULT_LLM_TRANSLATION_STYLE;
     document.getElementById('openai-compat-extra-body-json').value = '';
@@ -2057,13 +2404,12 @@ function loadDefaultConfig() {
     // 麦克风设备
     const micSelect = document.getElementById('mic-device');
     if (micSelect) micSelect.value = '';
+    applyMicGainConfig();
 
     // ASR 配置
-    document.getElementById('asr-backend').value = 'qwen_audio3';
-    const othersAsrDefault = document.getElementById('others-asr-backend');
-    if (othersAsrDefault) othersAsrDefault.value = '';
+    applyAsrChoices({});
     const othersEnabledDefault = document.getElementById('others-translation-enabled');
-    if (othersEnabledDefault) othersEnabledDefault.checked = false;
+    if (othersEnabledDefault) othersEnabledDefault.checked = true;
     const othersTargetDefault = document.getElementById('others-target-language');
     if (othersTargetDefault) othersTargetDefault.value = 'zh-CN';
     const qwenAudio3Default = document.getElementById('qwen-audio3-model');
@@ -2078,7 +2424,7 @@ function loadDefaultConfig() {
         min_speech_duration: 1.0,
         max_speech_duration: 30.0,
         silence_duration: 0.8,
-        pre_speech_duration: 0.2,
+        pre_speech_duration: 0.35,
     });
 
     if (isLocalAsrUiEnabled()) {
@@ -2143,6 +2489,8 @@ function refreshUiAfterServerConfigApply() {
 
 /** 将 GET /api/config 的 JSON 填回表单（不写入 localStorage、不改 touch） */
 function applyServerConfigPayload(config) {
+    loadOverlayPreferences(config);
+    lastModeToggles = {...DEFAULT_MODE_TOGGLES, ...config.toggles};
     if (config.features) {
         featureFlags = config.features;
     }
@@ -2154,12 +2502,12 @@ function applyServerConfigPayload(config) {
     document.getElementById('target-language').value = config.translation.target_language;
     document.getElementById('secondary-target-language').value = config.translation.secondary_target_language || '';
     document.getElementById('fallback-language').value = config.translation.fallback_language || '';
-    document.getElementById('translation-api-type').value = 'openrouter';
-    document.getElementById('openrouter-streaming-mode').checked = isStreamingStoredApiType(config.translation.api_type);
-    document.getElementById('openrouter-streaming-mode').disabled = false;
+    applyLocalTranslationConfig(config, isStreamingStoredApiType(config.translation.api_type));
     document.getElementById('llm-base-url').value = config.translation.llm_base_url || '';
     document.getElementById('llm-model').value = config.translation.llm_model || '';
     document.getElementById('openai-compat-extra-body-json').value = config.translation.openai_compat_extra_body_json || '';
+    if (config.translation.llm_translation_temperature != null) document.getElementById('llm-temperature').value = config.translation.llm_translation_temperature;
+    if (config.translation.translation_context_size != null) document.getElementById('translation-context-size').value = config.translation.translation_context_size;
     document.getElementById('llm-translation-formality').value =
         sanitizeLLMTranslationFormality(config.translation.llm_translation_formality);
     document.getElementById('llm-translation-style').value =
@@ -2167,6 +2515,7 @@ function applyServerConfigPayload(config) {
     setLLMParallelFastestModeSelect(
         resolveLLMParallelFastestModeFromStoredTranslation(config.translation),
     );
+    applySelfCorrectionSettings(config.translation);
     document.getElementById('show-partial-results').checked = config.translation.show_partial_results ?? false;
     document.getElementById('enable-furigana').checked = config.translation.enable_furigana ?? false;
     document.getElementById('enable-pinyin').checked = config.translation.enable_pinyin ?? false;
@@ -2179,9 +2528,11 @@ function applyServerConfigPayload(config) {
         showTag.checked = config.translation.show_original_and_lang_tag ?? true;
     }
 
-    document.getElementById('enable-mic-control').checked = config.mic_control.enable_mic_control;
+    document.getElementById('enable-mic-control').checked =
+        config.mic_control.sync_vrc_mic_state ?? config.mic_control.enable_mic_control ?? false;
     document.getElementById('mute-delay').value = config.mic_control.mute_delay_seconds;
     document.getElementById('enable-double-mute-clear').checked = config.mic_control.enable_double_mute_clear ?? true;
+    applyMicGainConfig(config.mic_control);
     const micSelect = document.getElementById('mic-device');
     if (micSelect && config.mic_control) {
         setMicDeviceSelectValue(micSelect, config.mic_control.mic_device_id);
@@ -2189,7 +2540,7 @@ function applyServerConfigPayload(config) {
 
     applyVrchatMicSettingsToForm(config);
 
-    document.getElementById('asr-backend').value = sanitizeAsrBackendValue(config.asr.preferred_backend);
+    applyAsrChoices(config);
     const qwenAudio3ModelEl = document.getElementById('qwen-audio3-model');
     if (qwenAudio3ModelEl) {
         qwenAudio3ModelEl.value = config.asr.qwen_audio3_model || DEFAULT_QWEN_AUDIO3_MODEL;
@@ -2204,7 +2555,6 @@ function applyServerConfigPayload(config) {
     if (config.custom_api) {
         applyCustomApiConfigToForm({
             CUSTOM_API_BASE_URL: config.custom_api.base_url,
-            CUSTOM_API_KEY: config.custom_api.key,
             CUSTOM_API_MODEL: config.custom_api.model,
             CUSTOM_API_TARGET_LANGUAGE: config.custom_api.target_language,
             CUSTOM_API_TIMEOUT: config.custom_api.timeout,
@@ -2216,6 +2566,7 @@ function applyServerConfigPayload(config) {
     document.getElementById('language-detector').value = config.language_detector.type;
     applySourceLanguageInputFromStored(config.translation.source_language);
     applyAutoLanguageDetectorIfNeeded();
+    if (config.panel?.desktop_snip_hotkey != null) document.getElementById('desktop-snip-hotkey').value = config.panel?.desktop_snip_hotkey;
     document.getElementById('panel-width').value = (config.panel && config.panel.width) || 600;
     getNormalizedPanelWidth();
     const bypassOscEl = document.getElementById('bypass-osc-udp-port-check');
@@ -2278,9 +2629,8 @@ function applyServerConfigPayload(config) {
     if (config.others_translation) {
         applyOthersTranslationForm(config.others_translation);
     }
-    if (config.screen_translation) {
-        applyScreenTranslationForm(config.screen_translation);
-    }
+    applySpatialTranslationForm(config, true);
+    spatialProviderStatusMs = Number(config.config_applied_at_ms) || 0;
     if (window.GanlanApiMode) window.GanlanApiMode.absorbServerConfig(config, customFieldSnapshot);
     applyDisplayMode(config.display?.mode);
     refreshPanelSettingMirrors();
@@ -2305,8 +2655,8 @@ async function reconcileMainConfigWithServerAtStartup() {
 
         if (serverBootMs !== lastSeenBootMs) {
             // 后端（重新）启动过 → 大面板本地配置推到后端
-            setLastSeenBootMs(serverBootMs);
-            const ok = await saveConfig(true);
+            const ok = await saveConfig(true, true, true);
+            if (ok) setLastSeenBootMs(serverBootMs);
             console.log(ok
                 ? '对账：后端新启动，已将本地配置推送到服务器'
                 : '对账：后端新启动，本地配置推送失败');
@@ -2334,22 +2684,28 @@ async function reconcileMainConfigWithServerAtStartup() {
  * 首次打开（localStorage 无配置）时从服务器拉取全量配置。
  */
 async function loadConfigFromServer() {
+    let cfg;
     try {
         const response = await fetch(`${API_BASE}/config`);
-        const cfg = await response.json();
-        applyServerConfigPayload(cfg);
-        saveConfigToLocalStorage();
-
-        const appliedMs = Number(cfg.config_applied_at_ms) || 0;
-        if (appliedMs > 0) setMainConfigTouchMs(appliedMs);
-        const bootMs = Number(cfg.backend_boot_ms) || 0;
-        if (bootMs > 0) setLastSeenBootMs(bootMs);
-
-        refreshUiAfterServerConfigApply();
-        console.log('已从服务器加载配置（首次打开）');
+        if (response.ok) {
+            const serverCfg = await response.json();
+            applyServerConfigPayload(serverCfg);
+            cfg = serverCfg;
+        }
     } catch (error) {
         console.error('加载服务器配置失败:', error);
     }
+
+    const hasSavedKeys = loadAPIKeys();
+    if (!cfg) return;
+    saveConfigToLocalStorage();
+    setMainConfigTouchMs(cfg.config_applied_at_ms);
+    const keyUpdates = getRuntimeApiKeyUpdates();
+    const needsKeySync = (hasSavedKeys && Object.values(keyUpdates).some(Boolean))
+        || keyUpdates.screen_ocr !== undefined;
+    if (!needsKeySync || await saveConfig(true)) setLastSeenBootMs(cfg.backend_boot_ms);
+    refreshUiAfterServerConfigApply();
+    console.log('已从服务器加载配置（首次打开）');
 }
 
 // 保存配置到 localStorage
@@ -2368,15 +2724,22 @@ function saveConfigToLocalStorage() {
         const openaiExtraBodyJson = document.getElementById('openai-compat-extra-body-json').value.trim();
 
         const config = {
+            toggles: {...lastModeToggles},
+            desktop_overlay_enabled: overlayPreferences.desktop,
+            vr_overlay_enabled: overlayPreferences.vr,
             translation: {
+                ...getSelfCorrectionSettings(),
                 enable_translation: document.getElementById('enable-translation').checked,
                 target_language: document.getElementById('target-language').value,
                 secondary_target_language: document.getElementById('secondary-target-language').value || null,
                 fallback_language: document.getElementById('fallback-language').value || null,
                 api_type: actualApiType,
+                cloud_streaming_mode: document.getElementById('openrouter-streaming-mode').checked,
                 llm_base_url: llmBaseUrl,
                 llm_model: llmModel,
-                llm_translation_formality: sanitizeLLMTranslationFormality(
+                llm_translation_temperature: Number(document.getElementById('llm-temperature').value),
+            translation_context_size: Number(document.getElementById('translation-context-size').value),
+            llm_translation_formality: sanitizeLLMTranslationFormality(
                     document.getElementById('llm-translation-formality').value
                 ),
                 llm_translation_style: sanitizeLLMTranslationStyle(
@@ -2397,14 +2760,15 @@ function saveConfigToLocalStorage() {
                     : true,
             },
             mic_control: {
-                enable_mic_control: document.getElementById('enable-mic-control').checked,
+                sync_vrc_mic_state: document.getElementById('enable-mic-control').checked,
                 mute_delay_seconds: parseFloat(document.getElementById('mute-delay').value),
                 enable_double_mute_clear: document.getElementById('enable-double-mute-clear').checked,
                 mic_device_id: document.getElementById('mic-device')?.value || null,
+                ...getMicGainConfigFromForm(),
             },
             vrchat_mic: getVrchatMicSettingsFromForm(),
             asr: {
-                preferred_backend: sanitizeAsrBackendValue(document.getElementById('asr-backend').value),
+                model: asrChoiceForSave('self'),
                 qwen_audio3_model: (document.getElementById('qwen-audio3-model')?.value || '').trim() || DEFAULT_QWEN_AUDIO3_MODEL,
                 enable_hot_words: document.getElementById('enable-hot-words').checked,
                 use_international_endpoint: document.getElementById('use-international-endpoint').checked,
@@ -2424,6 +2788,7 @@ function saveConfigToLocalStorage() {
             },
             panel: {
                 width: getNormalizedPanelWidth(),
+                desktop_snip_hotkey: document.getElementById('desktop-snip-hotkey').value,
             },
             osc: {
                 send_target_port: getOscSendTargetPortFromForm(),
@@ -2443,12 +2808,13 @@ function saveConfigToLocalStorage() {
                 min_samples: parseInt(document.getElementById('smart-target-min-samples')?.value || '3'),
             },
             others_translation: {
-                asr_backend: '',   // 1.1.2：跟随「API 配置」，不再单独选
+                asr_model: asrChoiceForSave('others'),
                 target_language: (document.getElementById('others-target-language')?.value || '').trim() || 'zh-CN',
             },
-            screen_translation: getScreenTranslationConfigFromForm(),
+            spatial: getSpatialTranslationConfigFromForm(),
             display: { mode: currentDisplayMode },
             local_asr: isLocalAsrUiEnabled() ? getLocalAsrConfigFromForm() : null,
+            local_translation: getLocalTranslationConfigFromForm(),
             api: window.GanlanApiMode ? window.GanlanApiMode.serialize() : undefined,
         };
 
@@ -2507,6 +2873,7 @@ function handleTranslationApiChange(event) {
     const warningElement = document.getElementById('translation-api-warning');
 
     updateOpenRouterStreamingUi();
+    void refreshLocalTranslationStatus();
     const expandLlmPanel = newApi === 'openrouter' && !isLLMConnectionFieldsComplete();
     updateLLMSettingsVisibility(newApi, expandLlmPanel);
     updateLLMStreamingPromoState();
@@ -2535,12 +2902,13 @@ document.addEventListener('DOMContentLoaded', function () {
 });
 
 // 当设置改变时自动保存（延迟保存，避免频繁请求）
-function onSettingChange(changedElement = null) {
+function onSettingChange(changedElement = null, { applySelfConfirm = false } = {}) {
     touchMainPanelUserEditedAt();
     applyAsrBackendLocks();
     applyAutoLanguageDetectorIfNeeded();
     updateDashscopeKeyFieldState();
     updateLLMStreamingPromoState();
+    renderLocalAsrStatus();
 
     // 清除之前的定时器
     if (autoSaveTimer) {
@@ -2549,14 +2917,17 @@ function onSettingChange(changedElement = null) {
 
     // 200ms后自动保存（更快响应，静默保存）
     autoSaveTimer = setTimeout(async () => {
-        // 先保存到本地浏览器
-        saveConfigToLocalStorage();
-
-        // 再保存到服务器
-        const saveSucceeded = await saveConfig(true); // true表示是自动保存，不重启服务
+        const saveSucceeded = await saveConfig(true, applySelfConfirm);
         if (!saveSucceeded) {
+            if (lastAsrSaveError) {
+                for (const lane of Object.keys(ASR_MODEL_SELECTORS)) {
+                    if (!pendingAsrChoices[lane]) asrSelect(lane).value = savedAsrChoices[lane];
+                }
+                renderLocalAsrStatus();
+            }
             return;
         }
+        saveConfigToLocalStorage();
 
         // 如果服务正在运行，仅在必要时（如 ASR 后端等）重启；否则只保存并通知后端热加载配置
         const statusResponse = await fetch(`${API_BASE}/status`);
@@ -2584,7 +2955,8 @@ function onSettingChange(changedElement = null) {
 }
 
 // 保存配置
-async function saveConfig(autoSave = false) {
+async function saveConfig(autoSave = false, applySelfConfirm = false, applySpatialProvider = !autoSave) {
+    lastAsrSaveError = '';
     const t = window.i18n ? window.i18n.t : (key) => key;
 
     try {
@@ -2597,7 +2969,7 @@ async function saveConfig(autoSave = false) {
         }
 
         // 1.1.2：发给后端的是「API 配置」当前模式实际用的地址、模型（百炼模式 = 百炼的地址）
-        const apiPlan = window.GanlanApiMode ? window.GanlanApiMode.effective() : null;
+        const apiPlan = window.GanlanApiMode ? window.GanlanApiMode.effective(asrChoiceForSave('self')) : null;
         const llmBaseUrl = apiPlan ? apiPlan.llm.baseUrl : document.getElementById('llm-base-url').value.trim();
         const llmModel = apiPlan ? apiPlan.llm.model : document.getElementById('llm-model').value.trim();
         const openaiExtraBodyJson = apiPlan
@@ -2605,7 +2977,11 @@ async function saveConfig(autoSave = false) {
             : document.getElementById('openai-compat-extra-body-json').value.trim();
 
         const config = {
+            toggles: {...lastModeToggles},
+            desktop_overlay_enabled: overlayPreferences.desktop,
+            vr_overlay_enabled: overlayPreferences.vr,
             translation: {
+                ...getSelfCorrectionSettings(),
                 enable_translation: document.getElementById('enable-translation').checked,
                 target_language: document.getElementById('target-language').value,
                 secondary_target_language: document.getElementById('secondary-target-language').value || null,
@@ -2613,7 +2989,9 @@ async function saveConfig(autoSave = false) {
                 api_type: actualApiType,
                 llm_base_url: llmBaseUrl,
                 llm_model: llmModel,
-                llm_translation_formality: sanitizeLLMTranslationFormality(
+                llm_translation_temperature: Number(document.getElementById('llm-temperature').value),
+            translation_context_size: Number(document.getElementById('translation-context-size').value),
+            llm_translation_formality: sanitizeLLMTranslationFormality(
                     document.getElementById('llm-translation-formality').value
                 ),
                 llm_translation_style: sanitizeLLMTranslationStyle(
@@ -2634,17 +3012,15 @@ async function saveConfig(autoSave = false) {
                     : true,
             },
             mic_control: {
-                enable_mic_control: document.getElementById('enable-mic-control').checked,
+                sync_vrc_mic_state: document.getElementById('enable-mic-control').checked,
                 mute_delay_seconds: parseFloat(document.getElementById('mute-delay').value),
                 enable_double_mute_clear: document.getElementById('enable-double-mute-clear').checked,
                 mic_device_id: document.getElementById('mic-device')?.value || null,
+                ...getMicGainConfigFromForm(),
             },
             vrchat_mic: getVrchatMicSettingsFromForm(),
             asr: {
-                // 兼容模式里填百炼地址 + 实时流式模型时，实际走百炼实时识别（api-mode.js 的 compatRealtimeAsr）
-                preferred_backend: apiPlan && apiPlan.asrRealtime
-                    ? 'qwen_audio3'
-                    : sanitizeAsrBackendValue(document.getElementById('asr-backend').value),
+                model: asrChoiceForSave('self') || apiPlan?.asrBackend || 'qwen_audio3',
                 qwen_audio3_model: apiPlan
                     ? apiPlan.asrModel
                     : ((document.getElementById('qwen-audio3-model')?.value || '').trim() || DEFAULT_QWEN_AUDIO3_MODEL),
@@ -2655,7 +3031,7 @@ async function saveConfig(autoSave = false) {
             },
             custom_api: {
                 base_url: document.getElementById('custom-api-base-url')?.value.trim() || '',
-                key: document.getElementById('custom-api-key')?.value.trim() || '',
+                key: getApiKeyUpdate('custom-api-key'),
                 model: document.getElementById('custom-api-model')?.value.trim() || '',
                 target_language: document.getElementById('custom-api-target-language')?.value.trim() || 'ja',
                 timeout: parseInt(document.getElementById('custom-api-timeout')?.value || '30', 10) || 30,
@@ -2675,13 +3051,15 @@ async function saveConfig(autoSave = false) {
                 min_samples: parseInt(document.getElementById('smart-target-min-samples')?.value || '3'),
             },
             others_translation: {
-                asr_backend: '',   // 1.1.2：跟随「API 配置」，不再单独选
+                asr_model: asrChoiceForSave('others'),
                 target_language: (document.getElementById('others-target-language')?.value || '').trim() || 'zh-CN',
             },
-            screen_translation: getScreenTranslationConfigFromForm(true),
+            spatial: getSpatialTranslationConfigFromForm(apiPlan?.ocr),
+            api: apiPlan ? { mode: apiPlan.mode } : undefined,
             display: { mode: currentDisplayMode },
             panel: {
                 width: getNormalizedPanelWidth(),
+                desktop_snip_hotkey: document.getElementById('desktop-snip-hotkey').value,
             },
             osc: {
                 send_target_port: getOscSendTargetPortFromForm(),
@@ -2693,13 +3071,19 @@ async function saveConfig(autoSave = false) {
                     document.getElementById('osc-send-error-messages')?.checked === true,
             },
             local_asr: isLocalAsrUiEnabled() ? getLocalAsrConfigFromForm() : null,
-            api_keys: {
-                dashscope: getEffectiveDashscopeKey(),
-                llm: getEffectiveLLMApiKeyForCurrentMode(),
-                screen_ocr: getScreenOcrApiKey(),
-            }
+            local_translation: getLocalTranslationConfigFromForm(),
+            api_keys: getRuntimeApiKeyUpdates(apiPlan),
         };
 
+        if (actualApiType === 'local_llm') {
+            delete config.translation.llm_base_url;
+            delete config.translation.llm_model;
+            delete config.translation.openai_compat_extra_body_json;
+            delete config.api_keys.llm;
+        }
+        if (!applySelfConfirm) delete config.translation.self_confirm_before_send;
+        const providerEdit = spatialProviderPending;
+        if (!providerEdit && !applySpatialProvider) delete config.spatial.ocr_provider;
         const response = await fetch(`${API_BASE}/config`, {
             method: 'POST',
             headers: {
@@ -2711,6 +3095,14 @@ async function saveConfig(autoSave = false) {
         const result = await response.json();
 
         if (result.success) {
+            for (const lane of Object.keys(ASR_MODEL_SELECTORS)) {
+                savedAsrChoices[lane] = asrChoiceForSave(lane);
+            }
+            if (applySelfConfirm) selfConfirmStatusMs = Number(result.config_applied_at_ms) || 0;
+            if (config.spatial.ocr_provider) {
+                spatialProviderStatusMs = Math.max(spatialProviderStatusMs, Number(result.config_applied_at_ms) || 0);
+                if (spatialProviderPending === providerEdit) spatialProviderPending = null;
+            }
             if (result.config_applied_at_ms != null && result.config_applied_at_ms !== undefined) {
                 setMainConfigTouchMs(result.config_applied_at_ms);
             }
@@ -2719,7 +3111,10 @@ async function saveConfig(autoSave = false) {
             }
             return true;
         } else {
-            const localizedMsg = localizeBackendMessage(result.message_id, result.message);
+            const localizedMsg = result.message_id === 'msg.asrSwitchFailed'
+                ? t('msg.asrSwitchFailed', { reason: result.message })
+                : localizeBackendMessage(result.message_id, result.message);
+            lastAsrSaveError = localizedMsg;
             showMessage(t('msg.saveConfigFailed') + ': ' + localizedMsg, 'error');
             return false;
         }
@@ -2747,43 +3142,60 @@ function renderServiceLifecycle(status, t) {
     const lifecycle = getServiceLifecycle(status);
     const statusText = document.getElementById('status-text');
     const statusDot = document.getElementById('status-dot');
-    const startBtn = document.getElementById('start-btn');
-    const stopBtn = document.getElementById('stop-btn');
+
     const modes = status?.modes || {};
 
+    if (status.toggles) lastModeToggles = status.toggles;
+    const micSync = document.getElementById('enable-mic-control');
+    if (micSync && !micSync.disabled && typeof status.sync_vrc_mic_state === 'boolean') {
+        micSync.checked = status.sync_vrc_mic_state;
+    }
     document.body.dataset.serviceLifecycle = lifecycle;
     statusDot.classList.remove('running', 'starting', 'stopping');
     renderModeRows(modes);
 
-    const runningModes = SERVICE_MODES.filter((m) => modeStateKind(modes[m]) === 'running');
     if (lifecycle === 'running') {
-        statusText.textContent = runningModes.length
-            ? t('status.modesRunning', { modes: runningModes.map((m) => t(`mode.${m}`)).join(' · ') })
-            : t('status.running');
+        setElementI18nText(statusText, 'status.running', t);
         statusDot.classList.add('running');
     } else if (lifecycle === 'starting') {
-        statusText.textContent = t('status.starting');
+        setElementI18nText(statusText, 'status.starting', t);
         statusDot.classList.add('starting');
     } else if (lifecycle === 'stopping') {
-        statusText.textContent = t('status.stopping');
+        setElementI18nText(statusText, 'status.stopping', t);
         statusDot.classList.add('stopping');
     } else {
-        statusText.textContent = t('status.notRunning');
+        setElementI18nText(statusText, 'home.standby', t);
     }
+    const start = document.getElementById('start-btn');
+    const stop = document.getElementById('stop-btn');
+    const allRunning = SERVICE_MODES.every(role => modeStateKind(modes[role]) === 'running');
+    start.disabled = lifecycle === 'stopping' || SERVICE_MODES.some(role => modeBusy[role]) || allRunning;
+    stop.disabled = lifecycle === 'stopped' || lifecycle === 'stopping';
+    setElementI18nText(start, 'btn.startAllModes', t);
+    setElementI18nText(stop, lifecycle === 'stopping' ? 'btn.stopping' : 'btn.stopAllModes', t);
 
-    const anyBusy = SERVICE_MODES.some((m) => modeBusy[m]);
-    startBtn.disabled = lifecycle === 'stopping' || anyBusy || runningModes.length === SERVICE_MODES.length;
-    setElementI18nText(startBtn, 'btn.startAllModes', t);
-    stopBtn.disabled = lifecycle === 'stopped' || lifecycle === 'stopping';
-    setElementI18nText(stopBtn, lifecycle === 'stopping' ? 'btn.stopping' : 'btn.stopAllModes', t);
+
 }
 
 async function updateStatus() {
+    const revision = {...overlayRevision};
     try {
         const response = await fetch(`${API_BASE}/status`);
         const status = await response.json();
+        const bootMs = Number(status.backend_boot_ms) || 0;
+        const lastBoot = getLastSeenBootMs();
+        if (bootMs && lastBoot && bootMs !== lastBoot) {
+            restartConfigSync ??= reconcileMainConfigWithServerAtStartup().finally(() => { restartConfigSync = null; });
+            await restartConfigSync;
+            return true;
+        }
 
         const t = window.i18n ? window.i18n.t : (key) => key;
+        const toggleChanged = status.toggles && Object.keys(DEFAULT_MODE_TOGGLES)
+            .some((mode) => status.toggles[mode] !== lastModeToggles[mode]);
+        const micSync = document.getElementById('enable-mic-control');
+        const micSyncChanged = micSync && !micSync.disabled && typeof status.sync_vrc_mic_state === 'boolean'
+            && micSync.checked !== status.sync_vrc_mic_state;
         renderServiceLifecycle(status, t);
         // VR 附属程序那边也能切桌面/VR，跟着后端走
         if (status.display_mode && status.display_mode !== currentDisplayMode && !displayModeBusy) {
@@ -2791,19 +3203,45 @@ async function updateStatus() {
             saveConfigToLocalStorage();
         }
         renderVrOverlayStatus(status.vr_overlay, t);
+        for (const role of ['desktop', 'vr']) {
+            const input = document.getElementById(`home-toggle-${role}-overlay`);
+            const value = status[role + '_overlay_enabled'];
+            if (!input.disabled && revision[role] === overlayRevision[role]
+                && typeof value === 'boolean' && overlayPreferences[role] !== value) {
+                overlayPreferences[role] = value;
+                input.checked = value;
+                saveConfigToLocalStorage();
+            }
+        }
 
         // 后端时间戳比大面板记录更新 → 有人（小面板等）在别处改了配置 → 拉到大面板
         const serverTs = Number(status.config_applied_at_ms) || 0;
         const mainTs = getMainConfigTouchMs();
+        if (spatialProviderPending === null && serverTs >= spatialProviderStatusMs
+            && ['cloud', 'local'].includes(status.spatial?.ocr_provider)) {
+            spatialProviderStatusMs = serverTs;
+            if (setSpatialOcrProviderForm(status.spatial.ocr_provider)) saveConfigToLocalStorage();
+        }
+        const confirmInput = document.getElementById('self-confirm-before-send');
+        if (!selfConfirmBusy && confirmInput && serverTs >= selfConfirmStatusMs
+            && typeof status.self_confirm_mode === 'boolean') {
+            selfConfirmStatusMs = serverTs;
+            selfConfirmSupported = status.self_confirm_supported !== false;
+            if (confirmInput.checked !== status.self_confirm_mode) {
+                confirmInput.checked = status.self_confirm_mode;
+                saveConfigToLocalStorage();
+            }
+            renderSelfConfirmAvailability();
+        }
         if (serverTs > mainTs && status.target_language) {
-            // 主语言、第二语言、他人 / 屏幕的译文语言（悬浮窗快捷按钮、语音控制插件会改）
+            // 主语言、第二语言、他人 / 空间截图的译文语言（悬浮窗快捷按钮、语音控制插件会改）
             const synced = [
                 ['target-language', status.target_language],
                 ['secondary-target-language', status.secondary_target_language],
                 ['others-target-language', status.others_target_language],
-                ['screen-target-language', status.screen_target_language],
+                ['spatial-target-language', status.spatial?.target_language],
             ];
-            let changed = false;
+            let changed = toggleChanged || micSyncChanged;
             synced.forEach(([id, value]) => {
                 const input = document.getElementById(id);
                 if (!input || typeof value !== 'string') return;
@@ -2820,6 +3258,7 @@ async function updateStatus() {
             }
             setMainConfigTouchMs(serverTs);
         }
+        updateHomeLabels();
         return true;
     } catch (error) {
         console.error('更新状态失败:', error);
@@ -2860,12 +3299,11 @@ async function fetchOscUdpPortCheck() {
     return res.json();
 }
 
-// 启动模式（self / others / screen，可一次启动多个）
+// 启动模式（self / others，可一次启动多个）
 async function startService(modes = ['self']) {
     modes = (Array.isArray(modes) ? modes : [modes]).filter((m) => SERVICE_MODES.includes(m));
     if (!modes.length) return;
     const needsSelf = modes.includes('self');
-    const needsAsr = needsSelf || modes.includes('others');
     const startBtn = document.getElementById('start-btn');
     modes.forEach((m) => setModeBusy(m, true));
     const t = window.i18n ? window.i18n.t : (key) => key;
@@ -2893,98 +3331,44 @@ async function startService(modes = ['self']) {
     }
 
     try {
-        const asrBackend = document.getElementById('asr-backend').value;
+        const asrLanes = modes.filter(mode => mode in ASR_MODEL_SELECTORS);
+        const asrModels = asrLanes.map(chosenAsrModel);
         const dashscopeKey = getEffectiveDashscopeKey();
         const llmKey = getEffectiveLLMApiKeyForCurrentMode();
         const apiPlan = window.GanlanApiMode ? window.GanlanApiMode.effective() : null;
         const llmBaseUrl = apiPlan ? apiPlan.llm.baseUrl : document.getElementById('llm-base-url').value.trim();
         const llmModel = apiPlan ? apiPlan.llm.model : document.getElementById('llm-model').value.trim();
         const hasLLMKey = runtimeCredentialStatus.llm.api_key_set || !!llmKey;
-
         const enableTranslation = document.getElementById('enable-translation').checked;
-        const translationApiSelect = document.getElementById('translation-api-type');
-        let translationApiType = translationApiSelect.value;
+        const translationApiType = document.getElementById('translation-api-type').value;
+        const translationNeeded = (needsSelf && enableTranslation) || modes.includes('others');
+        const requiresDashscopeKey = asrModels.some(model => CLOUD_DASHSCOPE_ASR.has(model))
+            || (needsSelf && enableTranslation && translationApiType === 'qwen_mt');
 
-        const requiresDashscopeKey = needsAsr && currentConfigRequiresDashscopeKey();
-
-        // 1.1.2「API 配置」：按当前模式（百炼 / OpenAI 兼容）检查要用到的那几项填了没有
-        if (window.GanlanApiMode && asrBackend !== 'local') {
-            const translationNeeded = (needsSelf && enableTranslation) || modes.includes('others') || modes.includes('screen');
-            const missing = window.GanlanApiMode.missingFor(modes, translationNeeded);
-            if (missing) {
-                showMessage('❌ ' + missing.message, 'error');
-                startBtn.disabled = false;
-                startBtn.textContent = t('btn.startAllModes');
-                window.GanlanApiMode.reveal([missing.id]);
-                return;
-            }
-        }
-
-        if (needsAsr && asrBackend === 'local') {
-            if (!isLocalAsrUiEnabled()) {
-                showMessage('❌ ' + t('msg.localAsrDisabledInBuild'), 'error');
-                startBtn.disabled = false;
-                startBtn.textContent = t('btn.startAllModes');
-                return;
-            }
-            const localResponse = await fetch(`${API_BASE}/local-asr/status`);
-            const localPayload = await localResponse.json();
-            const localEngine = document.getElementById('local-asr-engine')?.value || 'sensevoice';
-            const engineStatus = localPayload?.engines?.[localEngine];
-            if (!engineStatus || !engineStatus.ready) {
-                if (!engineStatus) {
-                    showMessage('❌ ' + t('msg.localAsrNotReady'), 'error');
-                } else if (engineStatus.model_cached && Array.isArray(engineStatus.runtime_issues) && engineStatus.runtime_issues.length) {
-                    showMessage(
-                        '❌ ' + t('msg.localAsrNeedPythonDeps', { deps: engineStatus.runtime_issues.join(', ') }),
-                        'error',
-                    );
-                } else if (engineStatus.model_cached === false) {
-                    showMessage('❌ ' + t('msg.localAsrNotReady'), 'error');
-                } else {
-                    showMessage('❌ ' + t('msg.localAsrNeedSilero'), 'error');
-                }
-                ensureCollapsibleExpanded('local-asr-settings');
+        if (asrModels.some(model => model.startsWith('local:'))) {
+            await pollLocalAsrStatus();
+            const unreadyLane = asrLanes.find((lane, index) => {
+                const model = asrModels[index];
+                if (!model.startsWith('local:')) return false;
+                return chosenAsrModel(lane) !== model || !localAsrPayload?.engines?.[model.slice(6)]?.ready
+                    || pendingAsrChoices[lane] || (!asrSelect(lane).value && pendingAsrChoices.self);
+            });
+            if (unreadyLane) {
+                showMessage('❌ ' + t(isLocalAsrUiEnabled() ? 'msg.localAsrNotReady' : 'msg.localAsrDisabledInBuild'), 'error');
+                document.getElementById(unreadyLane + '-asr-model-status')?.scrollIntoView({ block: 'nearest' });
                 startBtn.disabled = false;
                 startBtn.textContent = t('btn.startAllModes');
                 return;
             }
         }
 
-        if (requiresDashscopeKey && !dashscopeKey) {
-            showMessage('❌ ' + t('msg.dashscopeRequired'), 'error');
+        const missing = window.GanlanApiMode?.missingFor(translationNeeded, asrModels);
+        if (missing) {
+            showMessage('❌ ' + missing.message, 'error');
             startBtn.disabled = false;
             startBtn.textContent = t('btn.startAllModes');
-
-            // 展开 API 配置，高亮百炼 Key 输入框
-            if (window.GanlanApiMode) {
-                window.GanlanApiMode.reveal(['dashscope-api-key']);
-            } else {
-                const apiKeysSection = document.getElementById('api-keys');
-                if (apiKeysSection.classList.contains('collapsed')) {
-                    toggleCollapsible('api-keys');
-                }
-                highlightInput('dashscope-api-key');
-            }
-
+            window.GanlanApiMode.reveal([missing.id]);
             return;
-        }
-
-        if (needsAsr && (asrBackend === 'custom_stt' || asrBackend === 'custom_audio')) {
-            const customBase = document.getElementById('custom-api-base-url')?.value.trim() || '';
-            const customKey = document.getElementById('custom-api-key')?.value.trim() || '';
-            const customModel = document.getElementById('custom-api-model')?.value.trim() || '';
-            const customMissing = [];
-            if (!customBase) customMissing.push('custom-api-base-url');
-            if (!customKey) customMissing.push('custom-api-key');
-            if (!customModel) customMissing.push('custom-api-model');
-            if (customMissing.length > 0) {
-                showMessage('❌ ' + t('msg.customAsrRequired'), 'error');
-                startBtn.disabled = false;
-                startBtn.textContent = t('btn.startAllModes');
-                expandLLMSettingsPanel([customMissing[0]]);
-                return;
-            }
         }
 
         if (requiresDashscopeKey) {
@@ -3008,7 +3392,7 @@ async function startService(modes = ['self']) {
             }
         }
 
-        if ((needsSelf && enableTranslation) || modes.includes('others') || modes.includes('screen')) {
+        if ((needsSelf && enableTranslation) || modes.includes('others')) {
             if (translationApiType === 'openrouter') {
                 const missingFields = [];
                 const missingLabels = [];
@@ -3048,12 +3432,6 @@ async function startService(modes = ['self']) {
         }
         console.log('✓ 配置已同步到服务器');
 
-        const apiKeys = {
-            dashscope: dashscopeKey,
-            llm: llmKey,
-            screen_ocr: getScreenOcrApiKey(),
-        };
-
         const response = await fetch(`${API_BASE}/modes/start`, {
             method: 'POST',
             headers: {
@@ -3061,7 +3439,7 @@ async function startService(modes = ['self']) {
             },
             body: JSON.stringify({
                 modes,
-                api_keys: apiKeys,
+                api_keys: getRuntimeApiKeyUpdates(),
                 bypass_osc_udp_port_check:
                     document.getElementById('bypass-osc-udp-port-check')?.checked === true,
             }),
@@ -3103,9 +3481,13 @@ async function startService(modes = ['self']) {
     }
 }
 
-const SERVICE_MODES = ['self', 'others', 'screen'];
+const SERVICE_MODES = ['self', 'others'];
+const DEFAULT_MODE_TOGGLES = {self: true, others: true, screenshot: true};
 const modeBusy = {};
-let lastModeStatus = { self: 'stopped', others: 'stopped', screen: 'stopped' };
+let lastModeToggles = {...DEFAULT_MODE_TOGGLES};
+const overlayPreferences = {desktop: true, vr: true};
+const overlayRevision = {desktop: 0, vr: 0};
+let lastModeStatus = { self: 'stopped', others: 'stopped' };
 
 function setModeBusy(mode, busy) {
     modeBusy[mode] = !!busy;
@@ -3115,60 +3497,54 @@ function setModeBusy(mode, busy) {
 function modeStateKind(raw) {
     const value = String(raw || 'stopped');
     if (value.startsWith('error')) return 'error';
+    if (value.startsWith('standby')) return 'standby';
     return ['running', 'starting', 'stopping'].includes(value) ? value : 'stopped';
 }
 
 function renderModeRows(modes) {
     const t = window.i18n ? window.i18n.t : (key) => key;
-    lastModeStatus = Object.assign({ self: 'stopped', others: 'stopped', screen: 'stopped' }, modes || {});
-    SERVICE_MODES.forEach((mode) => {
-        const row = document.querySelector(`.mode-row[data-mode="${mode}"]`);
+    lastModeStatus = Object.assign({ self: 'stopped', others: 'stopped' }, modes || {});
+    syncMicLevelPolling();
+    Object.keys(DEFAULT_MODE_TOGGLES).forEach((mode) => {
+        const row = document.querySelector(`.home-row[data-mode="${mode}"]`);
         if (!row) return;
-        const raw = String(lastModeStatus[mode] || 'stopped');
+        const enabled = lastModeToggles[mode];
+        const raw = mode === 'screenshot' ? (enabled ? 'running' : 'stopped') : String(lastModeStatus[mode] || 'stopped');
         let kind = modeStateKind(raw);
         if (modeBusy[mode] && (kind === 'stopped' || kind === 'error')) kind = 'starting';
         row.dataset.state = kind;
-        const stateEl = document.getElementById(`mode-state-${mode}`);
-        if (stateEl) {
-            stateEl.textContent = kind === 'error' ? raw.replace(/^error:\s*/, '') : t(`mode.state.${kind}`);
-            stateEl.title = raw;
-        }
-        const btn = document.getElementById(`mode-btn-${mode}`);
-        if (btn) {
-            setElementI18nText(btn, kind === 'running' ? 'btn.modeStop' : 'btn.modeStart', t);
-            btn.disabled = kind === 'starting' || kind === 'stopping' || !!modeBusy[mode];
-        }
+        const input = document.getElementById(`home-toggle-${mode}`);
+        input.checked = enabled;
+        input.disabled = !!modeBusy[mode];
+        row.title = kind === 'error' ? raw : t(`mode.state.${kind}`);
+        if (mode === 'screenshot') document.getElementById('home-snip-btn').disabled = !enabled;
     });
 }
 
-async function toggleMode(mode) {
-    const kind = modeStateKind(lastModeStatus[mode]);
-    if (modeBusy[mode] || kind === 'starting' || kind === 'stopping') return;
-    if (kind === 'running') {
-        await stopModes([mode]);
-    } else {
-        await startService([mode]);
-    }
-}
-
-async function stopModes(modes) {
+async function toggleMode(mode, enabled = !lastModeToggles[mode]) {
+    if (modeBusy[mode]) return;
     const t = window.i18n ? window.i18n.t : (key) => key;
-    modes.forEach((m) => setModeBusy(m, true));
+    setModeBusy(mode, true);
     try {
-        const response = await fetch(`${API_BASE}/modes/stop`, {
+        const response = await fetch(`${API_BASE}/toggles`, {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ modes }),
+            body: JSON.stringify({[mode]: enabled}),
         });
         const result = await response.json();
         if (!result.success) {
-            showMessage(t('msg.serviceStopFailed') + (result.message || ''), 'error');
+            showMessage(result.message || t('msg.configUpdateFailed'), 'error');
+        } else {
+            lastModeToggles = result.toggles;
+            saveConfigToLocalStorage();
+            setMainConfigTouchMs(result.config_applied_at_ms);
+            renderModeRows(result.modes);
         }
     } catch (error) {
-        console.error('停止模式失败:', error);
-        showMessage(t('msg.stopServiceFailed'), 'error');
+        console.error('Error updating translation toggle:', error);
+        showMessage(t('msg.configUpdateFailed'), 'error');
     } finally {
-        modes.forEach((m) => setModeBusy(m, false));
+        setModeBusy(mode, false);
         await updateStatus();
     }
 }
@@ -3276,7 +3652,6 @@ function isResetManagedStorageKey(key) {
 
 /**
  * 「恢复默认设置」不动「API 配置」这张卡（地址、模型、国际版、模式；Key 本来就保留）。
- * 以前靠模板把翻译的地址、模型放回去，图像识别的却被默认值冲掉了；现在整张卡原样留着。
  */
 function snapshotApiCardFields() {
     const snap = [];
@@ -3348,7 +3723,14 @@ async function resetToDefaults() {
         if (!defaultsResponse.ok) {
             throw new Error(`defaults HTTP ${defaultsResponse.status}`);
         }
-        const defaults = await defaultsResponse.json();
+        const rawDefaults = await defaultsResponse.json();
+        const defaults = {
+            ...rawDefaults,
+            desktop_overlay_enabled: rawDefaults.desktop_overlay_enabled ?? true,
+            vr_overlay_enabled: rawDefaults.vr_overlay_enabled ?? true,
+            panel: {desktop_snip_hotkey: 'Alt+Shift+Q', ...rawDefaults.panel},
+            translation: {llm_translation_temperature: 0.2, translation_context_size: 6, ...rawDefaults.translation},
+        };
         applyServerConfigPayload(defaults);
         resetPanelFloatingModeSetting();
         resetQuickLanguageSettings();
@@ -3360,7 +3742,7 @@ async function resetToDefaults() {
 
         restoreApiCardFields(apiCardSnapshot);
 
-        const saveSucceeded = await saveConfig(true);
+        const saveSucceeded = await saveConfig(true, true);
         if (!saveSucceeded) {
             throw new Error('default configuration was rejected by backend');
         }
@@ -3796,14 +4178,10 @@ async function setDisplayMode(mode) {
 function renderVrOverlayStatus(info, t) {
     const row = document.getElementById('vr-status-row');
     const text = document.getElementById('vr-status-text');
-    const btn = document.getElementById('vr-launch-btn');
     if (!row || !text) return;
     const connected = !!info?.connected;
     row.dataset.connected = connected ? 'true' : 'false';
-    let key = connected ? 'vr.status.connected' : 'vr.status.disconnected';
-    if (info && info.openvr_installed === false) key = 'vr.status.noOpenvr';
-    setElementI18nText(text, key, t);
-    if (btn) btn.hidden = connected;
+    setElementI18nText(text, connected ? 'home.vrConnected' : 'home.vrWaiting', t);
 }
 
 async function launchVrOverlay() {
@@ -3817,51 +4195,111 @@ async function launchVrOverlay() {
     }
 }
 
-async function openMiniPanel(role) {
-    const t = window.i18n ? window.i18n.t : (key) => key;
-    const panelRole = role === 'others' || role === 'screen' ? role : 'self';
+function loadOverlayPreferences(config) {
+    for (const role of ['desktop', 'vr']) {
+        const value = config[role + '_overlay_enabled'];
+        if (typeof value !== 'boolean') continue;
+        overlayPreferences[role] = value;
+        document.getElementById(`home-toggle-${role}-overlay`).checked = value;
+    }
+}
 
+function updateHomeLabels() {
+    const locale = window.i18n?.getCurrentLanguage() || 'zh-CN';
+    for (const role of ['self', 'others']) {
+        const code = document.getElementById(role === 'self' ? 'target-language' : 'others-target-language').value;
+        let name = code;
+        try {
+            const tag = {'zh-cn': 'zh-Hans', 'zh-tw': 'zh-Hant'}[code.toLowerCase()] || code;
+            name = new Intl.DisplayNames([locale], {type: 'language'}).of(tag);
+        } catch { /* custom language */ }
+        document.getElementById('home-target-' + role).textContent = '→ ' + (name || '—');
+    }
+    document.querySelectorAll('[data-ui-lang]').forEach(button => {
+        button.setAttribute('aria-pressed', String(button.dataset.uiLang === locale));
+    });
+    document.getElementById('home-hotkey').textContent = document.getElementById('desktop-snip-hotkey').value;
+}
+
+function getUnifiedPanelOptions() {
+    return {
+        role: 'unified',
+        floating_mode: document.getElementById('panel-floating-mode').checked,
+        quick_language_settings: getQuickLanguageSettingsForPanel(),
+    };
+}
+
+async function changeHomeOverlay(role, input) {
+    overlayRevision[role]++;
+    const enabled = input.checked;
+    input.disabled = true;
+    let path = '/api/vr/overlay-enabled';
+    let body = {enabled};
+    if (role === 'desktop') {
+        path = enabled ? '/api/open-panel' : '/api/close-panel';
+        body = enabled ? getUnifiedPanelOptions() : {role: 'unified'};
+    }
     try {
-        // 先将当前配置同步到后端
-        const configSaved = await saveConfig(true);
-        if (!configSaved) {
-            showMessage('❌ ' + t('msg.syncConfigFailed'), 'error');
-            return;
-        }
-
-        // 收集 API Keys 一并发送给后端，写入进程内运行配置
-        const apiKeys = {
-            dashscope: getEffectiveDashscopeKey(),
-            llm: getEffectiveLLMApiKeyForCurrentMode(),
-            screen_ocr: getScreenOcrApiKey(),
-        };
-        const floatingMode = document.getElementById('panel-floating-mode')?.checked ?? false;
-        const quickLanguageSettings = getQuickLanguageSettingsForPanel();
-
-        const response = await fetch('/api/open-panel', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({
-                api_keys: apiKeys,
-                floating_mode: floatingMode,
-                quick_language_settings: quickLanguageSettings,
-                role: panelRole,
-            }),
+        const response = await fetch(path, {
+            method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(body),
         });
         const result = await response.json();
-
-        if (result.success) {
-            const openedKey = {
-                others: 'msg.othersPanelOpened',
-                screen: 'msg.screenPanelOpened',
-            }[panelRole] || 'msg.selfPanelOpened';
-            showMessage(t(openedKey) || t('msg.panelOpened') || '小面板已打开', 'success');
-        } else {
-            showMessage((t('msg.panelFailed') || '无法打开小面板: ') + result.error, 'error');
-        }
-    } catch (error) {
-        showMessage('请求失败: ' + error, 'error');
+        if (!response.ok || !result.success) throw new Error();
+        overlayPreferences[role] = typeof result.enabled === 'boolean' ? result.enabled : enabled;
+        input.checked = overlayPreferences[role];
+        saveConfigToLocalStorage();
+    } catch {
+        input.checked = overlayPreferences[role];
+        showMessage(t('msg.configUpdateFailed'), 'error');
+    } finally {
+        overlayRevision[role]++;
+        input.disabled = false;
+        void updateStatus();
     }
+}
+
+function setupHomeControls() {
+    for (const role of Object.keys(DEFAULT_MODE_TOGGLES)) {
+        const input = document.getElementById('home-toggle-' + role);
+        input.disabled = false;
+        input.checked = lastModeToggles[role];
+        input.addEventListener('change', () => toggleMode(role, input.checked));
+    }
+    for (const role of ['desktop', 'vr']) {
+        const input = document.getElementById(`home-toggle-${role}-overlay`);
+        input.disabled = false;
+        input.addEventListener('change', () => changeHomeOverlay(role, input));
+    }
+    document.querySelectorAll('[data-ui-lang]').forEach(button => {
+        button.addEventListener('click', () => {
+            const select = document.getElementById('language-selector');
+            select.value = button.dataset.uiLang;
+            select.dispatchEvent(new Event('change', {bubbles: true}));
+        });
+    });
+    const hotkey = document.getElementById('desktop-snip-hotkey');
+    hotkey.addEventListener('change', () => {
+        hotkey.value = hotkey.value.trim() || 'Alt+Shift+Q';
+        updateHomeLabels();
+        onSettingChange(hotkey);
+    });
+    document.getElementById('ocr-settings-link').addEventListener('click', () => {
+        window.GanlanUiPages.setAppPage('models');
+        ensureCollapsibleExpanded('api-keys');
+        ensureCollapsibleExpanded('api-sub-ocr');
+        document.getElementById('spatial-ocr-provider').focus();
+    });
+    const snip = document.getElementById('home-snip-btn');
+    snip.disabled = !lastModeToggles.screenshot;
+    snip.addEventListener('click', async () => {
+        try {
+            const response = await fetch('/api/desktop/snip', {method: 'POST'});
+            if (!response.ok || (await response.json()).success === false) throw new Error();
+        } catch { showMessage(t('home.snipUnavailable'), 'error'); }
+    });
+    document.addEventListener('ganlan:page', updateHomeLabels);
+    document.addEventListener('i18n:languageChanged', updateHomeLabels);
+    updateHomeLabels();
 }
 
 async function updateIpcStatus() {
@@ -4067,7 +4505,9 @@ async function applySelectedPreset() {
         }
         applyPresetValuesToForm(data.values);
         if (status) { status.style.color = 'var(--success)'; status.textContent = `✓ 已应用「${name}」`; }
-        if (typeof onSettingChange === 'function') onSettingChange();
+        if (typeof onSettingChange === 'function') {
+            onSettingChange(null, { applySelfConfirm: 'SELF_CONFIRM_BEFORE_SEND' in data.values });
+        }
     } catch (err) {
         if (status) { status.style.color = 'var(--danger)'; status.textContent = `✗ ${err.message || err}`; }
     }
@@ -4148,7 +4588,7 @@ function collectBrowserApiKeys() {
         dashscope: document.getElementById('dashscope-api-key')?.value.trim() || '',
         llm: document.getElementById('llm-api-key')?.value.trim() || '',
         custom_asr: document.getElementById('custom-api-key')?.value.trim() || '',
-        screen_ocr: document.getElementById('screen-ocr-api-key')?.value.trim() || '',
+        screen_ocr: window.GanlanApiMode?.effective().ocr.key,
     };
     Object.keys(keys).forEach((k) => { if (!keys[k]) delete keys[k]; });
     return keys;
@@ -4327,12 +4767,12 @@ async function importPresetsFile(inputEl) {
 function collectAllSerializableConfig() {
     const out = {};
     const ids = [
-        'asr-backend', 'source-language', 'target-language', 'secondary-target-language', 'fallback-language',
+        'asr-backend', 'others-asr-backend', 'source-language', 'target-language', 'secondary-target-language', 'fallback-language',
         'translation-api-type', 'llm-base-url', 'llm-model', 'llm-translation-formality', 'llm-translation-style',
         'openrouter-streaming-mode', 'openai-compat-extra-body-json', 'llm-parallel-fastest-mode',
-        'enable-translation', 'show-partial-results', 'enable-furigana', 'enable-pinyin',
+        'enable-translation', 'self-correction-mode', 'self-confirm-before-send', 'self-asr-glossary-fix-enabled', 'show-partial-results', 'enable-furigana', 'enable-pinyin',
         'enable-arabic-reshaper', 'remove-trailing-period', 'show-original-and-lang-tag', 'text-fancy-style',
-        'enable-hot-words', 'enable-double-mute-clear', 'vad-enabled',
+        'enable-hot-words', 'enable-double-mute-clear', 'enable-mic-control', 'vad-enabled',
         'vad-mode', 'vad-threshold', 'vad-min-speech-duration', 'vad-max-speech-duration',
         'vad-silence-duration', 'vad-pre-speech-duration',
         'osc-compat-mode', 'osc-compat-listen-port', 'osc-send-target-port', 'osc-send-error-messages',
@@ -4349,8 +4789,7 @@ function collectAllSerializableConfig() {
         'qwen-audio3-model',
         'api-mode', 'bailian-llm-model', 'bailian-ocr-model',
         'others-target-language',
-        'screen-target-language', 'screen-hotkey',
-        'screen-ocr-base-url', 'screen-ocr-model',
+        'spatial-target-language', 'spatial-ocr-provider', 'screen-ocr-base-url', 'screen-ocr-model',
         'vrchat-mic-detection-enabled', 'vrchat-mic-user-open',
     ];
     ids.forEach((id) => {
@@ -4367,7 +4806,8 @@ function collectAllSerializableConfig() {
 
 // 把预设值映射回 config 字段名 → form 元素 id（与 collectAllSerializableConfig 对应）
 const PRESET_ID_TO_CONFIG = {
-    'asr-backend': 'PREFERRED_ASR_BACKEND',
+    'asr-backend': 'ASR_MODEL',
+    'others-asr-backend': 'OTHERS_ASR_MODEL',
     'source-language': 'SOURCE_LANGUAGE',
     'target-language': 'TARGET_LANGUAGE',
     'secondary-target-language': 'SECONDARY_TARGET_LANGUAGE',
@@ -4382,6 +4822,9 @@ const PRESET_ID_TO_CONFIG = {
     'llm-parallel-fastest-mode': 'LLM_PARALLEL_FASTEST_MODE',
     'enable-translation': 'ENABLE_TRANSLATION',
     'show-partial-results': 'SHOW_PARTIAL_RESULTS',
+    'self-correction-mode': 'SELF_CORRECTION_MODE',
+    'self-confirm-before-send': 'SELF_CONFIRM_BEFORE_SEND',
+    'self-asr-glossary-fix-enabled': 'SELF_ASR_GLOSSARY_FIX_ENABLED',
     'enable-furigana': 'ENABLE_JA_FURIGANA',
     'enable-pinyin': 'ENABLE_ZH_PINYIN',
     'enable-arabic-reshaper': 'ENABLE_ARABIC_RESHAPER',
@@ -4390,6 +4833,7 @@ const PRESET_ID_TO_CONFIG = {
     'text-fancy-style': 'TEXT_FANCY_STYLE',
     'enable-hot-words': 'ENABLE_HOT_WORDS',
     'enable-double-mute-clear': 'ENABLE_DOUBLE_MUTE_CLEAR',
+    'enable-mic-control': 'SYNC_VRC_MIC_STATE',
     'vad-enabled': 'VAD_ENABLED',
     'vad-mode': 'LOCAL_VAD_MODE',
     'vad-threshold': 'LOCAL_VAD_THRESHOLD',
@@ -4431,8 +4875,8 @@ const PRESET_ID_TO_CONFIG = {
     'bailian-llm-model': 'BAILIAN_LLM_MODEL',
     'bailian-ocr-model': 'BAILIAN_OCR_MODEL',
     'others-target-language': 'OTHERS_TARGET_LANGUAGE',
-    'screen-target-language': 'SCREEN_TARGET_LANGUAGE',
-    'screen-hotkey': 'SCREEN_HOTKEY',
+    'spatial-target-language': 'SPATIAL_TARGET_LANGUAGE',
+    'spatial-ocr-provider': 'SPATIAL_OCR_PROVIDER',
     'screen-ocr-base-url': 'SCREEN_OCR_BASE_URL',
     'screen-ocr-model': 'SCREEN_OCR_MODEL',
     'vrchat-mic-detection-enabled': 'VRCHAT_MIC_DETECTION_ENABLED',
@@ -4453,6 +4897,14 @@ function applyPresetValuesToForm(values) {
         if (el.type === 'checkbox') el.checked = !!v;
         else if (typeof v === 'string' || typeof v === 'number') el.value = String(v);
     }
+    for (const lane of Object.keys(ASR_MODEL_SELECTORS)) {
+        delete pendingAsrChoices[lane];
+        delete asrSwitchErrors[lane];
+    }
+    if (['cloud', 'local'].includes(values.SPATIAL_OCR_PROVIDER)) {
+        spatialProviderPending = { provider: values.SPATIAL_OCR_PROVIDER };
+    }
+    renderLocalAsrStatus();
     // 旧预设没有 API_MODE：按里面的地址猜（百炼的地址 = 百炼模式）
     if (window.GanlanApiMode) {
         if (!('API_MODE' in values) && 'LLM_BASE_URL' in values) {
@@ -4527,6 +4979,28 @@ function onVrchatMicSettingChange() {
         }
     }).catch(() => {});
     refreshVrchatMicStatus();
+}
+
+async function onVrcMicSyncChange() {
+    const toggle = document.getElementById('enable-mic-control');
+    toggle.disabled = true;
+    try {
+        const response = await fetch(`${API_BASE}/vrchat/mic-setting`, {
+            method: 'POST',
+            headers: {'Content-Type': 'application/json'},
+            body: JSON.stringify({sync_vrc_mic_state: toggle.checked}),
+        });
+        const result = await response.json();
+        if (!result.success) throw new Error(result.message);
+        saveConfigToLocalStorage();
+        setMainConfigTouchMs(result.config_applied_at_ms);
+    } catch (error) {
+        toggle.checked = !toggle.checked;
+        showMessage(_vrchatMicT('msg.configUpdateFailed'), 'error');
+    } finally {
+        toggle.disabled = false;
+        void refreshVrchatMicStatus();
+    }
 }
 
 async function refreshVrchatMicStatus() {
@@ -4839,9 +5313,6 @@ async function analyzeLogs() {
     const plan = window.GanlanApiMode ? window.GanlanApiMode.effective() : null;
     const keysFilled = window.GanlanApiMode ? window.GanlanApiMode.keysFilled() : {};
     const needs = ['asr', 'llm'];
-    if (['running', 'starting'].includes(modeStateKind(lastModeStatus.screen)) || modeStateKind(lastModeStatus.screen) === 'error') {
-        needs.push('ocr');
-    }
     const llm = plan && plan.llm.key ? {
         base_url: plan.llm.baseUrl, api_key: plan.llm.key, model: plan.llm.model, extra_body: plan.llm.extraBody,
     } : {};
@@ -4908,7 +5379,7 @@ async function analyzeLogs() {
         buttons,
     });
     if (choice === 'fill') {
-        if (window.GanlanUiPages) window.GanlanUiPages.setAppPage('core', { save: true });
+        if (window.GanlanUiPages) window.GanlanUiPages.setAppPage('models', { save: true });
         const plan2 = window.GanlanApiMode ? window.GanlanApiMode.effective() : null;
         const target = !plan2 || plan2.mode === 'bailian' ? 'dashscope-api-key' : (keysFilled.llm ? 'custom-api-key' : 'llm-api-key');
         setTimeout(() => expandLLMSettingsPanel([target]), 60);

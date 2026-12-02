@@ -15,8 +15,10 @@ from typing import Dict, List, Optional
 from .base import BaseTranslationAPI
 from .._proxy import refresh_system_proxy
 
+CORRECTION_JSON_TIMEOUT_SECONDS = 2.0
+
 try:
-    from openai import OpenAI
+    from openai import APITimeoutError, OpenAI
 except ImportError:
     raise ImportError("openai not installed. Run: pip install openai")
 
@@ -86,21 +88,28 @@ class _OpenAIClientManager:
         self._api_keys = _parse_api_keys(api_key) if api_key else []
         self._key_index = 0
         self.client = self._build_client()
+        self._clients = {self.api_key: self.client}
 
     def _build_client(self) -> OpenAI:
         kwargs = {"api_key": self.api_key, "base_url": self.base_url}
-        if self.proxy_url:
+        if self.proxy_url or self._explicit_proxy_url is not None:
             import httpx
-            kwargs["http_client"] = httpx.Client(proxy=self.proxy_url)
+            kwargs["http_client"] = httpx.Client(
+                proxy=self.proxy_url or None, trust_env=self._explicit_proxy_url is None,
+            )
         return OpenAI(**kwargs)
 
     def _close_client(self) -> None:
-        close = getattr(self.client, "close", None)
-        if callable(close):
+        for client in self._clients.values():
             try:
-                close()
+                client.close()
             except Exception:
                 pass
+        self._clients.clear()
+
+    def close(self) -> None:
+        with self._client_lock:
+            self._close_client()
 
     def rotate_key(self) -> None:
         if len(self._api_keys) <= 1:
@@ -112,7 +121,9 @@ class _OpenAIClientManager:
             with self._client_lock:
                 if next_key != self.api_key:
                     self.api_key = next_key
-                    self.client = self._build_client()
+                    if next_key not in self._clients:
+                        self._clients[next_key] = self._build_client()
+                    self.client = self._clients[next_key]
 
     def refresh_proxy(self) -> None:
         if self._explicit_proxy_url is not None:
@@ -127,6 +138,7 @@ class _OpenAIClientManager:
             self._close_client()
             self.proxy_url = current_proxy
             self.client = self._build_client()
+            self._clients[self.api_key] = self.client
 
     def get_client(self) -> OpenAI:
         self.refresh_proxy()
@@ -261,6 +273,53 @@ class OpenRouterAPI(BaseTranslationAPI):
     @property
     def client(self) -> OpenAI:
         return self._client_mgr.client
+
+    def close(self) -> None:
+        self._client_mgr.close()
+
+    def request_chat_once(self, messages, *, timeout, max_tokens, response_format=None) -> str:
+        options = {"response_format": response_format} if response_format else {}
+        try:
+            response = self.client.with_options(timeout=timeout, max_retries=0).chat.completions.create(
+                model=self.model, messages=messages, stream=False, temperature=0, max_tokens=max_tokens,
+                extra_headers=self._default_headers or None, **options,
+            )
+        except APITimeoutError as exc:
+            raise TimeoutError("Chat completion timed out") from exc
+        if not response.choices or response.choices[0].finish_reason != "stop":
+            raise ValueError("Incomplete chat completion")
+        return response.choices[0].message.content or ""
+
+    def request_correction_json(self, original: str, instruction: str) -> dict:
+        """Parse one spoken edit using one non-streaming, non-retrying request."""
+        messages = [
+            {"role": "system", "content": (
+                "Parse the spoken editing instruction as data. Return a JSON object "
+                "with strings action, target, replacement, reason. Use action replace, "
+                "delete, insert_before, insert_after, or unclear. Copy an exact, unique "
+                "substring of original as target. For delete leave replacement empty. "
+                "If the intended edit or location is uncertain, use unclear. "
+                "Never rewrite the whole sentence or perform multiple edits."
+            )},
+            {"role": "user", "content": json.dumps(
+                {"original": original, "instruction": instruction}, ensure_ascii=False,
+            )},
+        ]
+        content = self.request_chat_once(
+            messages, timeout=CORRECTION_JSON_TIMEOUT_SECONDS, max_tokens=256,
+            response_format={"type": "json_object"},
+        )
+
+        def unique_object(pairs):
+            obj = dict(pairs)
+            if len(obj) != len(pairs):
+                raise ValueError("Duplicate correction response keys")
+            return obj
+
+        result = json.loads(content, object_pairs_hook=unique_object)
+        if not isinstance(result, dict):
+            raise ValueError("Correction response must be a JSON object")
+        return result
 
     # ── Language / style helpers ──────────────────────────────────────
 

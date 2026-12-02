@@ -1,14 +1,4 @@
-/**
- * 「个性化」大类（1.1.2，岚：可以对软件进行个性化设定，页面在上行标签栏的插件后）。
- *
- *   配色：预设 + 主题色 / 背景 / 卡片 / 文字 / 首页强调色 / 首页遮罩色，每个都能输十六进制或用调色盘
- *         （调色盘是页面里画的，安装版窗口里 <input type=color> 会弹 Qt 的灰色对话框）。
- *   首页：换图片（选好先裁剪）、重新裁剪、恢复默认图片、遮罩浓度；四段文字。
- *   导出 / 导入 / 恢复默认：个性化配置单独存（数据目录的 personalization.json + personalization\ 图片），
- *         和预设、浏览器里的设置分开；导出是一个 .json（图片用 base64 带上）。
- *
- * 改了马上生效（theme.js 设颜色变量、i18n 的 GL_TEXT_OVERRIDES 换首页文字），停手半秒后存到后端。
- */
+// Theme controls share the existing personalization import/export format.
 (function () {
     'use strict';
 
@@ -43,8 +33,6 @@
         { key: 'background', label: 'theme.background', hint: 'theme.followHint', varName: '--bg' },
         { key: 'surface', label: 'theme.surface', hint: 'theme.followHint', varName: '--surface' },
         { key: 'text', label: 'theme.text', hint: 'theme.followHint', varName: '--ink' },
-        { key: 'hero_accent', label: 'theme.heroAccent', hint: 'theme.heroAccentHint', varName: '--hero-accent' },
-        { key: 'hero_shade', label: 'theme.heroShade', hint: 'theme.heroShadeHint', varName: '--hero-shade' },
     ];
 
     const TEXT_FIELDS = [
@@ -112,7 +100,21 @@
         themeAnimTimer = setTimeout(() => root.classList.remove('gl-theme-animating'), 650);
     }
 
+    const appearanceColors = {
+        light: {background: '', surface: '', text: ''},
+        dark: {background: '#141B19', surface: '#202A26', text: '#E6EEE9'},
+    };
+
+    function renderAppearance() {
+        document.querySelectorAll('[data-appearance]').forEach(button => {
+            const palette = appearanceColors[button.dataset.appearance];
+            const selected = Object.entries(palette).every(([key, color]) => settings.theme[key] === color);
+            button.setAttribute('aria-pressed', String(selected));
+        });
+    }
+
     function applyTheme() {
+        renderAppearance();
         animateThemeChange();
         Theme.apply(settings.theme);
         renderColorValues();
@@ -481,6 +483,7 @@
     }
 
     function applyHeroImage(animate) {
+        if (!byId('hero-bg') && !byId('hero-preview-bg')) return;
         const url = heroImageUrl();
         const position = settings.image.custom ? 'center center' : 'center 32%';
         const bg = byId('hero-bg');
@@ -838,62 +841,14 @@
     // ---------- 初始化 ----------
 
     function bind() {
-        const imageInput = byId('hero-image-input');
-        byId('hero-image-choose')?.addEventListener('click', () => imageInput?.click());
-        imageInput?.addEventListener('change', () => {
-            const file = imageInput.files && imageInput.files[0];
-            imageInput.value = '';
-            handleImageFile(file);
+        renderAppearance();
+        document.querySelectorAll('[data-appearance]').forEach(button => {
+            button.addEventListener('click', () => {
+                Object.assign(settings.theme, appearanceColors[button.dataset.appearance]);
+                applyTheme();
+                scheduleSave();
+            });
         });
-        byId('hero-image-recrop')?.addEventListener('click', recrop);
-        byId('hero-image-default')?.addEventListener('click', useDefaultImage);
-        const preview = byId('hero-preview');
-        preview?.addEventListener('click', () => imageInput?.click());
-        preview?.addEventListener('keydown', (event) => {
-            if (event.key === 'Enter' || event.key === ' ') { event.preventDefault(); imageInput?.click(); }
-        });
-
-        // 「首页」页上：拖图片进窗口任何地方都换首页图片（plugins.js 这时候不接）
-        const onHeroPage = () => window.GanlanUiPages && window.GanlanUiPages.getPage() === 'hero';
-        const hasFiles = (event) => Array.from(event.dataTransfer?.types || []).includes('Files');
-        let depth = 0;
-        window.addEventListener('dragenter', (event) => {
-            if (!onHeroPage() || !hasFiles(event)) return;
-            event.preventDefault();
-            depth += 1;
-            preview?.classList.add('is-dragover');
-        });
-        window.addEventListener('dragover', (event) => {
-            if (!onHeroPage() || !hasFiles(event)) return;
-            event.preventDefault();
-            event.dataTransfer.dropEffect = 'copy';
-        });
-        window.addEventListener('dragleave', (event) => {
-            if (!onHeroPage() || !hasFiles(event)) return;
-            depth = Math.max(0, depth - 1);
-            if (!depth) preview?.classList.remove('is-dragover');
-        });
-        window.addEventListener('drop', (event) => {
-            if (!onHeroPage() || !hasFiles(event)) return;
-            event.preventDefault();
-            depth = 0;
-            preview?.classList.remove('is-dragover');
-            handleImageFile(event.dataTransfer.files && event.dataTransfer.files[0]);
-        });
-
-        const slider = byId('hero-overlay');
-        slider?.addEventListener('input', () => {
-            settings.hero.overlay = Number(slider.value);
-            applyOverlay();
-            scheduleSave();
-        });
-        byId('hero-text-reset')?.addEventListener('click', () => {
-            TEXT_FIELDS.forEach((field) => { settings.hero[field.key] = ''; });
-            renderTextFields();
-            applyTextOverrides();
-            scheduleSave();
-        });
-
         const importInput = byId('personalize-import-input');
         importInput?.addEventListener('change', () => {
             const file = importInput.files && importInput.files[0];

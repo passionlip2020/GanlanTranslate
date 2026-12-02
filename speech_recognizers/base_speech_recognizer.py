@@ -28,6 +28,10 @@ class SpeechRecognitionCallback(ABC):
         """Called when the recognizer session stops."""
         pass
 
+    def on_session_ready(self) -> None:  # pragma: no cover - optional hook
+        """Called when a remote recognizer acknowledges its configuration."""
+        pass
+
     def on_error(self, error: Exception) -> None:  # pragma: no cover - optional hook
         """Called when an unrecoverable error occurs."""
         pass
@@ -133,6 +137,14 @@ class MonoAudioSpeechRecognizer(SpeechRecognizer):
 
     def pause(self) -> None:
         self._recognizer.pause()
+
+    def discard_pending_audio(self) -> None:
+        discard = getattr(self._recognizer, 'discard_pending_audio', None)
+        if discard is not None:
+            discard()
+
+    def pause_for_standby(self) -> None:
+        getattr(self._recognizer, 'pause_for_standby', self._recognizer.stop)()
 
     def resume(self) -> None:
         self._recognizer.resume()
