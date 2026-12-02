@@ -11,17 +11,31 @@
 
 [Download Latest Fork Release](https://github.com/passionlip2020/GanlanTranslate/releases/latest) · [Upstream Project](https://github.com/ganlanqwq/GanlanTranslate) · [MIT License](LICENSE.md)
 
-<img src="images/screenshot.jpg" alt="Ganlan Translate main window" width="860">
+<img src="images/screenshot-v2.png" alt="Ganlan Translate v2 main window" width="860">
 
 </div>
 
-## Fork Highlights (v2 UX & Architecture Overhaul)
+## v2 Flagship New Features
 
-- **Instant Pure Switches (Default ON)**: Self / Others / Screenshot translation now toggle softly in milliseconds while stopping audio capture & remote sessions immediately when turned OFF (zero idle billing). Added a **"Sync VRC Microphone State"** switch (default OFF so self translation can work independently of VRC mute state).
-- **Obsidian-Glass VR Floating HUD (No SteamVR Dashboard)**: Removed the SteamVR Dashboard tab and migrated all controls into an in-overlay Settings view; enlarged clickable **Self / Others / Screenshot** quick-toggle pills in the header with an adjacent padlock lock button; enlarged magnetic hit-zone & double-sided aiming for the collapsed restore button.
-- **VR Spatial Screenshot Translation Upgrade**: Dual-mode Cloud Vision OCR / Local RapidOCR, D3D11 ROI crop, up to 3 pinned results, independent passive bilingual hover tooltip showing **both Original & Translation** without clipping, plus viewfinder centering convergence & anti-drift calibration.
-- **VR Floating Keyboard Redesign**: Unified obsidian-glass styling, wider anti-misclick keys (`1560×680`, default `0.68 m`), and refactored spatial gestures (**Grip + Trigger push/pull = scale in place**, **Grip + Thumbstick Y = adjust distance**).
-- **Compact Desktop UI + Region Snip Bilingual Translation**: Minimalist home switches + 4-tab settings with a fixed top bar; auto-opens both unified desktop overlay and VR overlay on startup (`--manual`, never auto-starts SteamVR); global hotkey **`Alt+Shift+Q`** for native-DPI multi-monitor region snipping with in-place translation cards and bilingual hover tooltips.
+### 1. In-VR Spatial Screenshot Translation
+- **Raise Hand to Frame, In-Place World Translation**: Raise either controller beside your head for ~0.2s in SteamVR to bring up a centered obsidian-glass viewfinder (grip to resize/reposition distance, grip + thumbstick to nudge offset, one-click recenter in settings). Tap Trigger to capture and place translated text directly over the original text in VR space, with up to 3 pinned results at once.
+- **Cloud Vision OCR / Local RapidOCR Dual Mode + D3D11 ROI Crop**: Choose between cloud multimodal OCR or offline zero-cost RapidOCR, accelerated by D3D11 GPU ROI cropping.
+- **Point-to-Read Bilingual Tooltip (Zero VRChat AFK)**: Point your controller ray at any translated block to show an independent, unclipped tooltip displaying **both Original and Translation** side-by-side vertically — strictly passive (`VROverlayInputMethod_None`, zero VRChat AFK). Double-tap Trigger to dismiss.
+
+### 2. In-VR Floating Virtual Keyboard
+- **Trilingual IME + Laser & Direct-Poke Typing**: Built specifically for VRChat with zero AFK, supporting both controller laser-pointing and close-range direct poke typing across **Chinese (Pinyin with auto-correction & personal lexicon), Japanese (Kana/Kanji candidates), and English + Symbols**.
+- **Wider Anti-Misclick Keys & Cursor Draft Editing**: Widened obsidian-glass layout (`1560×680`, `10px` gaps, default `0.68 m`) to prevent misclicks, with tap-to-place cursor in the preview bar, cursor left/right keys, voice dictation input, and one-tap Send.
+- **Intuitive Spatial Gestures**: While grabbing the keyboard (**Grip**), **hold Trigger and push/pull forward or backward to scale in place** (seamlessly re-anchoring on release), or **push Thumbstick up/down to adjust distance**.
+
+### 3. Self-Translation Confirm & AI Voice/Draft Correction
+- **Review Before Sending**: With Confirm Mode enabled, your recognized speech and translated draft stay in the pending review area (with optional reverse translation) until you tap Send — eliminating embarrassing misrecognitions in VRChat chatbox.
+- **Spoken AI Correction with Visual Diff**: Fix mistakes without re-speaking the whole sentence — simply tell it what to change (e.g., "change X to Y"), and the LLM updates the draft while showing a clear red/green diff highlight.
+- **Keyboard Editing, Dictation & Undo**: Refine any pending draft with the VR virtual keyboard, append via dictation, or one-tap **Undo** / Clear.
+
+### Additional v2 UX & Architecture Improvements
+- **Instant Pure Switches (Default ON)**: Self / Others / Screenshot translation toggle softly in milliseconds while stopping audio capture & remote sessions immediately when OFF (zero idle billing); added **"Sync VRC Microphone State"** switch (default OFF).
+- **Obsidian-Glass VR HUD (No SteamVR Dashboard)**: All settings migrated into the floating VR overlay; enlarged clickable **Self / Others / Screenshot** header pills with an adjacent anti-misclick padlock; expanded magnetic hit-zone & double-sided aiming for the collapsed restore pill.
+- **Compact Desktop UI + Mixed-DPI Region Snip**: Fixed top bar, minimalist Home switches & 4-tab settings, auto dual-overlay startup (`--manual`, never auto-starts SteamVR), and global hotkey **`Alt+Shift+Q`** for per-monitor native-DPI region snipping with in-place cards and bilingual hover tooltips.
 
 ## What it does
 
