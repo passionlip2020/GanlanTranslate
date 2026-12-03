@@ -157,8 +157,7 @@ class QwenAudio3SpeechRecognizer(DashscopeSpeechRecognizer):
         # Recognition.start(**kwargs) 会覆盖构造时的同名参数，因此每次会话
         # 都会带上重新计算的上下文；传 None 时 SDK 会把该参数剔除。
         raw_input = self._build_raw_input()
-        with self._lifecycle_lock:
-            self._require_recognition().start(raw_input=raw_input)
+        self._start_recognition(raw_input=raw_input)
 
     def stop(self) -> None:
         # pause() 已经把底层会话停掉了，闭麦状态下再关闭服务时 SDK 会抛

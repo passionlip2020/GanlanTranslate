@@ -110,10 +110,13 @@ def runtime(monkeypatch):
     async def init_audio(state):
         state.stream = stream
         state.input_block_size = 512
+        state._audio_selection = (config.MIC_DEVICE_ID, config.MIC_DEVICE_INDEX)
+        state._audio_hotplug_enabled = False
+        return True
 
     init = AsyncMock(side_effect=init_audio)
     close = AsyncMock()
-    monkeypatch.setattr(main, 'init_audio_stream', init)
+    monkeypatch.setattr(main, 'maintain_audio_source', init)
     monkeypatch.setattr(main, 'close_audio_stream', close)
     translator = SimpleNamespace(clear_contexts=Mock())
 
@@ -176,6 +179,53 @@ def test_stage1_defaults_and_legacy_preset_alias():
     assert _migrate_values({'ENABLE_MIC_CONTROL': True, 'SYNC_VRC_MIC_STATE': False}) == {
         'SYNC_VRC_MIC_STATE': False,
     }
+
+
+def test_mic_only_config_keeps_running_modes(runtime, monkeypatch):
+    import audio_capture
+
+    monkeypatch.setattr(config, 'MIC_DEVICE_ID', None)
+    monkeypatch.setattr(config, 'MIC_DEVICE_INDEX', None)
+    refresh_translator = main.reinitialize_translator_compat
+    retry_modes = AsyncMock(wraps=main.set_mode_toggles)
+    monkeypatch.setattr(main, 'set_mode_toggles', retry_modes)
+
+    async def maintain(state, **_):
+        state._audio_selection = (config.MIC_DEVICE_ID, config.MIC_DEVICE_INDEX)
+        return True
+
+    monkeypatch.setattr(audio_capture, 'maintain_audio_source', maintain)
+
+    async def run():
+        async with runtime.service() as (state, task):
+            await eventually(lambda: state.self_warm and state.others_warm and state.recognition_active)
+            old_tasks = state.mode_tasks.copy()
+            own = state.recognition_instance
+            others = state.others_recognition_instance
+            wake = Mock(wraps=state.mic_device_changed.set)
+            monkeypatch.setattr(state.mic_device_changed, 'set', wake)
+            retry_modes.reset_mock()
+            bad_response = await runtime.request('POST', '/api/config', {'mic_control': {'mic_device_id': 42}})
+            assert bad_response.status_code == 400
+            assert config.MIC_DEVICE_ID is None
+            wake.assert_not_called()
+
+            config.MIC_DEVICE_INDEX = 4
+            others_frames = others.send_audio_frame.call_count
+            response = await runtime.request('POST', '/api/config', {'mic_control': {'mic_device_id': 'unplugged-device'}})
+            assert response.status_code == 200
+            assert config.MIC_DEVICE_ID == 'unplugged-device'
+            assert config.MIC_DEVICE_INDEX is None
+            await eventually(lambda: wake.called and others.send_audio_frame.call_count > others_frames)
+            assert state.recognition_instance is own
+            assert state.others_recognition_instance is others
+            assert state.mode_tasks == old_tasks
+            assert state.mode_status == VOICE_MODES
+            assert not task.done()
+            refresh_translator.assert_not_called()
+            retry_modes.assert_not_awaited()
+
+    asyncio.run(run())
 
 
 def test_warm_toggle_gates_audio_and_keeps_shared_runtime(runtime):

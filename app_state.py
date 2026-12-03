@@ -28,6 +28,7 @@ class AppState:
         self.debug_pre_audio_recorder = None   # WaveDebugRecorder | None
         self.debug_audio_recorder = None       # WaveDebugRecorder | None
         self.audio_closing: bool = False
+        self.mic_device_changed = asyncio.Event()
 
         # ---- 线程 / 异步 ----
         self.executor: ThreadPoolExecutor = ThreadPoolExecutor(

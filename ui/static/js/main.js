@@ -4,8 +4,7 @@ const API_BASE = '/api';
 // 自动保存定时器
 let autoSaveTimer = null;
 
-/** PyAudio 解析到的系统默认输入设备 identity，用于检测默认设备是否变化 */
-let lastMicDefaultIdentity = null;
+let configPostQueue = Promise.resolve();
 
 // 配置键名
 const CONFIG_STORAGE_KEY = 'vrchat_translator_config';
@@ -1818,28 +1817,31 @@ function getMicGainConfigFromForm() {
     };
 }
 
-function setMicDeviceSelectValue(micSelect, value) {
+function setMicDeviceSelectValue(micSelect, value, previousLabel) {
     const id = value ? String(value) : '';
     if (id && !Array.from(micSelect.options).some((o) => o.value === id)) {
         const opt = document.createElement('option');
         opt.value = id;
-        opt.textContent = '…';
+        opt.textContent = previousLabel || window.i18n?.t('option.micUnavailable') || '麦克风暂不可用';
         micSelect.appendChild(opt);
     }
     micSelect.value = id;
+    micSelect.dataset.selectionKnown = 'true';
 }
 
-// 系统默认麦克风变化且当前选用「系统默认」时，保存并重启服务以重新打开采集流
-async function maybeRestartForNewSystemDefaultMic() {
+async function onMicDeviceChange(micSelect) {
+    const id = micSelect.value || null;
+    micSelect.dataset.selectionKnown = 'true';
+    touchMainPanelUserEditedAt();
     try {
-        const statusRes = await fetch(`${API_BASE}/status`);
-        const status = await statusRes.json();
-        if (getServiceLifecycle(status) !== 'running') return;
-        const ok = await saveConfig(true);
-        if (!ok) return;
-        await restartService();
-    } catch (e) {
-        console.warn('默认麦克风变更后重启服务失败:', e);
+        const result = await postConfig({ mic_control: { mic_device_id: id } });
+        if (!result.success) throw new Error(result.message);
+        if ((micSelect.value || null) === id) {
+            saveConfigToLocalStorage();
+            setMainConfigTouchMs(Math.max(getMainConfigTouchMs(), Number(result.config_applied_at_ms) || 0));
+        }
+    } catch (error) {
+        if ((micSelect.value || null) === id) showMessage(_vrchatMicT('msg.configUpdateFailed'), 'error');
     }
 }
 
@@ -1847,8 +1849,6 @@ async function maybeRestartForNewSystemDefaultMic() {
 async function refreshMicDevices(preserveSelection = true) {
     const micSelect = document.getElementById('mic-device');
     if (!micSelect) return;
-
-    const previousValue = preserveSelection ? micSelect.value : '';
 
     try {
         const response = await fetch(`${API_BASE}/audio/input-devices`);
@@ -1859,6 +1859,9 @@ async function refreshMicDevices(preserveSelection = true) {
             return;
         }
         const devices = Array.isArray(data.devices) ? data.devices : [];
+        const selection = preserveSelection && (micSelect.dataset.selectionKnown || micSelect.value)
+            ? micSelect.value : data.selected_id;
+        const previousLabel = Array.from(micSelect.options).find((option) => option.value === selection)?.textContent;
 
         // 重建选项
         micSelect.innerHTML = '';
@@ -1880,11 +1883,9 @@ async function refreshMicDevices(preserveSelection = true) {
             const name = d.name ? String(d.name) : '';
             nameCounts.set(name, (nameCounts.get(name) || 0) + 1);
         });
-        const ids = new Set();
         devices.forEach((d) => {
             if (!d.id) return;
             const id = String(d.id);
-            ids.add(id);
 
             const opt = document.createElement('option');
             opt.value = id;
@@ -1895,23 +1896,7 @@ async function refreshMicDevices(preserveSelection = true) {
             micSelect.appendChild(opt);
         });
 
-        // 优先保留当前选择；否则使用后端当前配置；最后回退默认
-        const serverSelected = data.selected_id ? String(data.selected_id) : '';
-        if (previousValue && ids.has(previousValue)) {
-            micSelect.value = previousValue;
-        } else if (serverSelected && ids.has(serverSelected)) {
-            micSelect.value = serverSelected;
-        } else {
-            micSelect.value = '';
-        }
-
-        const identity = `${defaultId ?? 'none'}|${displayDefaultName}`;
-        const prevIdentity = lastMicDefaultIdentity;
-        lastMicDefaultIdentity = identity;
-        // 后端录音会自己跟着系统默认麦克风换（follows_default）时不用重启服务
-        if (prevIdentity !== null && identity !== prevIdentity && micSelect.value === '' && !data.follows_default) {
-            void maybeRestartForNewSystemDefaultMic();
-        }
+        setMicDeviceSelectValue(micSelect, selection, previousLabel);
     } catch (e) {
         // 静默失败：不影响其它功能
         console.warn('获取麦克风列表失败:', e);
@@ -2954,6 +2939,19 @@ function onSettingChange(changedElement = null, { applySelfConfirm = false } = {
     }, 200);
 }
 
+function postConfig(config) {
+    const request = configPostQueue.then(async () => {
+        const response = await fetch(`${API_BASE}/config`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(config),
+        });
+        return response.json();
+    });
+    configPostQueue = request.catch(() => {});
+    return request;
+}
+
 // 保存配置
 async function saveConfig(autoSave = false, applySelfConfirm = false, applySpatialProvider = !autoSave) {
     lastAsrSaveError = '';
@@ -3020,7 +3018,7 @@ async function saveConfig(autoSave = false, applySelfConfirm = false, applySpati
             },
             vrchat_mic: getVrchatMicSettingsFromForm(),
             asr: {
-                model: asrChoiceForSave('self') || apiPlan?.asrBackend || 'qwen_audio3',
+                model: asrChoiceForSave('self'),
                 qwen_audio3_model: apiPlan
                     ? apiPlan.asrModel
                     : ((document.getElementById('qwen-audio3-model')?.value || '').trim() || DEFAULT_QWEN_AUDIO3_MODEL),
@@ -3084,15 +3082,7 @@ async function saveConfig(autoSave = false, applySelfConfirm = false, applySpati
         if (!applySelfConfirm) delete config.translation.self_confirm_before_send;
         const providerEdit = spatialProviderPending;
         if (!providerEdit && !applySpatialProvider) delete config.spatial.ocr_provider;
-        const response = await fetch(`${API_BASE}/config`, {
-            method: 'POST',
-            headers: {
-                'Content-Type': 'application/json',
-            },
-            body: JSON.stringify(config),
-        });
-
-        const result = await response.json();
+        const result = await postConfig(config);
 
         if (result.success) {
             for (const lane of Object.keys(ASR_MODEL_SELECTORS)) {

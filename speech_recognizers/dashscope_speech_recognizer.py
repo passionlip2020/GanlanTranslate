@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import logging
 import threading
+import time
 from typing import Any, Optional
 
 from dashscope.audio.asr import Recognition, RecognitionCallback, RecognitionResult
@@ -14,6 +15,26 @@ from .base_speech_recognizer import (
 )
 
 logger = logging.getLogger(__name__)
+_empty_session_logger = logger.getChild("empty_session")
+# The application defaults to ERROR, but these rate-limited diagnostics are
+# useful even when general warning logs are disabled.
+_empty_session_logger.setLevel(logging.WARNING)
+_EMPTY_SESSION_LOG_INTERVAL = 60.0
+_empty_session_log_lock = threading.Lock()
+_last_empty_session_log = float("-inf")
+
+
+def _log_empty_session(sent_frames, server_ready, empty, partial, final, reason):
+    global _last_empty_session_log
+    with _empty_session_log_lock:
+        now = time.monotonic()
+        if now - _last_empty_session_log < _EMPTY_SESSION_LOG_INTERVAL:
+            return
+        _last_empty_session_log = now
+    _empty_session_logger.warning(
+        "[DashScope] 空识别会话 sent_frames=%d server_ready=%s empty=%d partial=%d final=%d reason=%s",
+        sent_frames, server_ready, empty, partial, final, reason,
+    )
 
 
 class _DashscopeCallbackAdapter(RecognitionCallback):
@@ -23,6 +44,44 @@ class _DashscopeCallbackAdapter(RecognitionCallback):
         self._user_callback = user_callback
         self._stop_notify_lock = threading.Lock()
         self._stopped_notified = False
+        self._session_active = False
+
+    def begin_session(self) -> None:
+        with self._stop_notify_lock:
+            self._session_active = True
+            self._end_reason = None
+            self._sent_frames = 0
+            self._server_ready = False
+            self._empty = self._partial = self._final = 0
+            self._has_text = False
+
+    def mark_server_ready(self) -> None:
+        with self._stop_notify_lock:
+            if self._session_active:
+                self._server_ready = True
+
+    def count_sent_frame(self) -> None:
+        with self._stop_notify_lock:
+            if self._session_active:
+                self._sent_frames += 1
+
+    def request_end(self, reason: str) -> None:
+        with self._stop_notify_lock:
+            if self._session_active:
+                self._end_reason = reason
+
+    def finish_session(self, reason: str) -> None:
+        with self._stop_notify_lock:
+            if not self._session_active:
+                return
+            self._session_active = False
+            if self._has_text:
+                return
+            summary = (
+                self._sent_frames, self._server_ready, self._empty, self._partial,
+                self._final, reason if reason.endswith("_failed") or reason == "error" else self._end_reason or reason,
+            )
+        _log_empty_session(*summary)
 
     def on_open(self) -> None:
         with self._stop_notify_lock:
@@ -43,12 +102,15 @@ class _DashscopeCallbackAdapter(RecognitionCallback):
         self._user_callback.on_session_stopped()
 
     def on_close(self) -> None:
+        self.finish_session("close")
         self._notify_stopped_once()
 
     def on_complete(self) -> None:
+        self.finish_session("complete")
         self._notify_stopped_once()
 
     def on_error(self, message) -> None:  # type: ignore[override]
+        self.finish_session("error")
         # DashScope 1.25.24's RecognitionResult.__str__() may itself fail on
         # error responses because it expects a ``headers`` attribute. Never
         # stringify the SDK object as a fallback from this callback thread.
@@ -72,14 +134,22 @@ class _DashscopeCallbackAdapter(RecognitionCallback):
 
     def on_event(self, result: RecognitionResult) -> None:
         sentence = result.get_sentence()
-        if not sentence:
-            return
-
-        text = sentence.get("text")
+        text = sentence.get("text") if sentence else None
+        is_final = bool(sentence) and RecognitionResult.is_sentence_end(sentence)
+        with self._stop_notify_lock:
+            if self._session_active:
+                if sentence:
+                    if is_final:
+                        self._final += 1
+                    else:
+                        self._partial += 1
+                if text and text.strip():
+                    self._has_text = True
+                else:
+                    self._empty += 1
         if not text:
             return
 
-        is_final = RecognitionResult.is_sentence_end(sentence)
         confidence = sentence.get("confidence")
 
         event = RecognitionEvent(
@@ -118,11 +188,17 @@ class DashscopeSpeechRecognizer(SpeechRecognizer):
         self._recognition = Recognition(callback=self._adapter, **self._recognition_kwargs)
         input_stream = getattr(self._recognition, "_input_stream_cycle", None)
         ready = getattr(callback, "on_session_ready", None)
-        if input_stream is not None and ready is not None:
+        if input_stream is not None:
+            adapter = self._adapter
+
             def acknowledged_input_stream():
                 # DashScope only consumes this iterator after task-started.
-                ready()
-                yield from input_stream()
+                adapter.mark_server_ready()
+                if ready is not None:
+                    ready()
+                for frame in input_stream():
+                    adapter.count_sent_frame()
+                    yield frame
 
             self._recognition._input_stream_cycle = acknowledged_input_stream
 
@@ -133,13 +209,33 @@ class DashscopeSpeechRecognizer(SpeechRecognizer):
 
     def start(self) -> None:
         refresh_system_proxy_env()
+        self._start_recognition()
+
+    def _start_recognition(self, **kwargs) -> None:
         with self._lifecycle_lock:
-            self._require_recognition().start()
+            recognition = self._require_recognition()
+            if not getattr(recognition, "_running", False):
+                self._adapter.begin_session()
+            try:
+                recognition.start(**kwargs)
+            except Exception:
+                if not getattr(recognition, "_running", False):
+                    self._adapter.finish_session("start_failed")
+                raise
+
+    def _stop_recognition(self, reason: str) -> None:
+        self._adapter.request_end(reason)
+        try:
+            self._require_recognition().stop()
+        except Exception:
+            self._adapter.finish_session("stop_failed")
+            raise
+        self._adapter.finish_session(reason)
 
     def stop(self) -> None:
         with self._lifecycle_lock:
             try:
-                self._require_recognition().stop()
+                self._stop_recognition("stop")
             except Exception as e:
                 # stop 失败意味着服务端 task 可能未结束（悬挂/继续计费），
                 # 必须留下可观测的告警而不是静默吞掉；异常继续向上抛，
@@ -171,7 +267,7 @@ class DashscopeSpeechRecognizer(SpeechRecognizer):
             except Exception as e:
                 logger.warning('[Dashscope] 暂停前发送静音帧失败(忽略，继续停止会话): %s', e)
             try:
-                recognition.stop()
+                self._stop_recognition("pause")
             except Exception as e:
                 # 静音帧发送或 stop 失败都不阻断闭麦流程，但 stop 失败时
                 # 服务端会话可能悬挂，必须告警留痕。

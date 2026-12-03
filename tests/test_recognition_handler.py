@@ -829,7 +829,12 @@ class TestAudioExecutorSeparation:
         recognizer.send_audio_frame.side_effect = slow_send
 
         async def _test():
-            with patch("audio_capture.read_audio_data", side_effect=fake_read_audio_data):
+            state.mic_device_changed = asyncio.Event()
+            state._audio_selection = (audio_capture.config.MIC_DEVICE_ID, audio_capture.config.MIC_DEVICE_INDEX)
+            with (
+                patch("audio_capture.maintain_audio_source", return_value=True),
+                patch("audio_capture.read_audio_data", side_effect=fake_read_audio_data),
+            ):
                 await asyncio.wait_for(
                     audio_capture.audio_capture_task(state, recognizer),
                     timeout=1.0,

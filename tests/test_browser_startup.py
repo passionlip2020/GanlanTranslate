@@ -4,6 +4,7 @@ import json
 import shutil
 import subprocess
 from pathlib import Path
+from types import SimpleNamespace
 from uuid import uuid4
 
 import pytest
@@ -90,6 +91,10 @@ def test_browser_startup_syncs_effective_keys_for_vr(monkeypatch, scenario):
                     'saved': saved,
                     'missingInputs': missing,
                     'spatialTarget': target,
+                    'expectedAutoBackend': (
+                        None if scenario == 'server-config' else
+                        'qwen_audio3' if scenario in {'bailian', 'custom-realtime'} else 'custom_stt'
+                    ),
                 }),
                 cwd=ROOT,
                 capture_output=True,
@@ -103,7 +108,8 @@ def test_browser_startup_syncs_effective_keys_for_vr(monkeypatch, scenario):
             if getattr(config, attr) != value:
                 pytest.fail(f'{attr} differed from the expected runtime credential', pytrace=False)
         if scenario == 'custom-realtime':
-            assert config.PREFERRED_ASR_BACKEND == 'qwen_audio3'
+            assert config.PREFERRED_ASR_BACKEND == ''
+            assert config.resolve_asr_model('') == ('qwen_audio3', None)
 
         status = client.get('/api/credentials/status')
         assert status.json['llm']['api_key_set'] is True
@@ -168,6 +174,7 @@ def test_browser_spatial_ocr_legacy_drafts_and_provider_sync(monkeypatch, tmp_pa
                 input=json.dumps({
                     'origin': f'http://127.0.0.1:{port}', 'saved': saved, 'missingInputs': [],
                     'spatialTarget': 'ja', 'ocrLegacy': True,
+                    'ocrOverride': uuid4().hex,
                 }),
                 cwd=ROOT, capture_output=True, text=True, timeout=20,
             )
@@ -178,3 +185,44 @@ def test_browser_spatial_ocr_legacy_drafts_and_provider_sync(monkeypatch, tmp_pa
     finally:
         runtime.close()
         web._restore_runtime_config(snapshot)
+
+
+def test_browser_bailian_probe_and_mic_switch(monkeypatch):
+    import proxy_detector
+    import requests
+    import ui_locale
+    from ui import app as web
+
+    node = shutil.which('node')
+    if node is None:
+        pytest.skip('Node.js is required to run the desktop JavaScript')
+
+    bailian_key, custom_key = uuid4().hex, uuid4().hex
+    probes = []
+
+    def fake_probe(url, *, headers, json, timeout):
+        probes.append((url, json['model'], headers.get('Authorization') == f'Bearer {bailian_key}'))
+        return SimpleNamespace(status_code=200 if len(probes) == 1 else 401, text='Unauthorized')
+
+    monkeypatch.setattr(requests, 'post', fake_probe)
+    monkeypatch.setattr(proxy_detector, 'refresh_system_proxy_env', lambda: None)
+    monkeypatch.setattr(ui_locale, 'set_ui_language', lambda _: None)
+    with loopback_http(web.app) as port:
+        browser = subprocess.run(
+            [node, str(ROOT / 'tests' / 'browser_startup.cjs')],
+            input=json.dumps({
+                'origin': f'http://127.0.0.1:{port}',
+                'saved': {'ganlan-api-mode': 'custom'},
+                'missingInputs': [],
+                'hotSwitch': {'bailianKey': bailian_key, 'customKey': custom_key},
+            }),
+            cwd=ROOT, capture_output=True, text=True, timeout=20,
+        )
+    if browser.returncode:
+        pytest.fail(browser.stderr.strip() or 'Browser hot-switch regression failed', pytrace=False)
+
+    domestic = 'https://dashscope.aliyuncs.com/compatible-mode/v1/chat/completions'
+    international = 'https://dashscope-intl.aliyuncs.com/compatible-mode/v1/chat/completions'
+    assert probes == [(domestic, 'qwen3.7-flash', True)] + [
+        (endpoint, 'probe-model', True) for endpoint in (domestic, international)
+    ] * 4

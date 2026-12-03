@@ -24,6 +24,7 @@ ASR_SEND_QUEUE_SECONDS = 3.0
 ASR_SEND_QUEUE_MIN_FRAMES = 10
 ASR_MAX_AUDIO_FRAME_BYTES = 16 * 1024
 PCM16_SAMPLE_BYTES = 2
+MIC_DEVICE_RETRY_SECONDS = 1.0
 DASHSCOPE_SERVER_VAD_BACKENDS = frozenset({'qwen_audio3', 'dashscope'})
 # VAD 判停前等待发送队列排空的超时：网络劣化/WS 黑洞时 join() 不能无限等待，
 # 否则会永久卡死采集主循环
@@ -117,7 +118,11 @@ async def _run_recognizer_control_async(state, recognizer, method_name: str, *, 
         return False
 
 
-async def init_audio_stream(state):
+def _configured_mic():
+    return config.MIC_DEVICE_ID, config.MIC_DEVICE_INDEX
+
+
+async def init_audio_stream(state, selection=None):
     """异步初始化音频流。
 
     Args:
@@ -126,13 +131,11 @@ async def init_audio_stream(state):
     loop = asyncio.get_event_loop()
     state.ensure_audio_executor()
     state.audio_closing = False
+    selection = _configured_mic() if selection is None else selection
 
     def _init():
         with hold_portaudio("init_audio_stream"):
-            state.mic, device_index = audio_devices.acquire(
-                getattr(config, 'MIC_DEVICE_ID', None),
-                None,
-            )
+            state.mic, device_index = audio_devices.acquire(*selection)
             state._audio_hotplug_enabled = audio_devices.supports_hotplug
             target_rate = int(config.SAMPLE_RATE)
             target_channels = RECOGNIZER_CHANNELS
@@ -269,8 +272,7 @@ async def init_audio_stream(state):
                 print(f'[Audio] 发送给识别器前将转换为: {target_rate}Hz / {target_channels}ch / 16-bit')
 
             _init_debug_audio_recorders(state.input_sample_rate, target_rate)
-            state.capture_device_id = getattr(state.mic, 'device_id', None)
-            state._audio_selected_token = getattr(config, 'MIC_DEVICE_ID', None)
+            state.capture_device_id = getattr(state.mic, 'device_id', device_index)
             return state.stream
 
     try:
@@ -298,60 +300,80 @@ async def close_audio_stream(state):
                 except Exception:
                     logger.warning('Failed to close microphone stream', exc_info=True)
             if getattr(state, 'mic', None):
-                audio_devices.release(state.mic)
-            if getattr(state, 'debug_pre_audio_recorder', None):
-                saved_file = state.debug_pre_audio_recorder.file_path
-                state.debug_pre_audio_recorder.close()
-                print(f'[Audio] 重采样前的音频已保存到: {saved_file}')
-                state.debug_pre_audio_recorder = None
-            if getattr(state, 'debug_audio_recorder', None):
-                saved_file = state.debug_audio_recorder.file_path
-                state.debug_audio_recorder.close()
-                print(f'[Audio] 重采样后的音频已保存到: {saved_file}')
-                state.debug_audio_recorder = None
+                try:
+                    audio_devices.release(state.mic)
+                except Exception:
+                    logger.warning('Failed to release microphone device', exc_info=True)
+            for attr, stage in (('debug_pre_audio_recorder', '前'), ('debug_audio_recorder', '后')):
+                recorder = getattr(state, attr, None)
+                if recorder is not None:
+                    try:
+                        recorder.close()
+                        print(f'[Audio] 重采样{stage}的音频已保存到: {recorder.file_path}')
+                    except Exception:
+                        logger.warning('Failed to close microphone debug recorder', exc_info=True)
+                    finally:
+                        setattr(state, attr, None)
             state.stream = None
             state.mic = None
             state.audio_processor = None
+            state.resampler = None
+            state.capture_device_id = None
 
     await loop.run_in_executor(state.audio_executor, _close)
 
 
-async def maintain_audio_source(state):
+async def maintain_audio_source(state, *, before_close=None):
     """Reopen only capture on endpoint changes; never restart the ASR service.
 
     Missing explicit endpoints remain selected and are retried once per second.
     Enumeration and recorder lifetime operations share the single audio worker.
     """
     now = time.monotonic()
-    token = getattr(config, 'MIC_DEVICE_ID', None)
-    if (now < getattr(state, '_audio_next_device_check', 0.0)
-            and token == getattr(state, '_audio_selected_token', None)):
+    selection = _configured_mic()
+    if selection == getattr(state, '_audio_selection', None) and (
+        now < getattr(state, '_audio_next_device_check', 0.0)
+        or (state.stream and not state._audio_hotplug_enabled)
+    ):
         return bool(state.stream)
-    state._audio_next_device_check = now + 1.0
-    state._audio_selected_token = token
+    state._audio_next_device_check = now + MIC_DEVICE_RETRY_SECONDS
+    state._audio_selection = selection
     loop = asyncio.get_running_loop()
 
     def resolve():
-        return audio_devices.resolve(token, getattr(config, 'MIC_DEVICE_INDEX', None))
+        with hold_portaudio("resolve_audio_source"):
+            return audio_devices.resolve(*selection)
+
+    async def close_current():
+        if state.stream and before_close is not None:
+            await before_close()
+        if state.stream or state.mic:
+            await close_audio_stream(state)
 
     try:
         desired_id = await loop.run_in_executor(state.audio_executor, resolve)
         if state.stream and desired_id == getattr(state, 'capture_device_id', None):
             state._audio_device_error = None
             return True
-        await close_audio_stream(state)
-        await init_audio_stream(state)
-        state._audio_device_error = None
-        return True
     except Exception as exc:
-        if getattr(state, 'mic', None):
-            await close_audio_stream(state)
-        message = str(exc)
-        if message != getattr(state, '_audio_device_error', None):
-            # 用 print：网页「运行日志」只收 print，logging 的警告在那里看不到
-            print(f'[Audio] 麦克风暂不可用，等待设备恢复: {message}')
-        state._audio_device_error = message
-        return False
+        await close_current()
+        return _report_audio_device_error(state, exc)
+
+    await close_current()
+    try:
+        await init_audio_stream(state, selection)
+    except Exception as exc:
+        return _report_audio_device_error(state, exc)
+    state._audio_device_error = None
+    return True
+
+
+def _report_audio_device_error(state, exc):
+    message = str(exc)
+    if message != getattr(state, '_audio_device_error', None):
+        print(f'[Audio] 麦克风暂不可用，等待设备恢复: {message}')
+    state._audio_device_error = message
+    return False
 
 
 async def read_audio_data(state):
@@ -610,9 +632,40 @@ async def audio_capture_task(state, recognizer=None):
             and generation == getattr(state, 'audio_send_generation', 0)
         )
 
+    def _clear_vad_buffers():
+        nonlocal _vad_resume_pending
+        _vad_pre_buffer.clear()
+        _vad_resume_hold.clear()
+        _vad_flip_actions.clear()
+        _vad_resume_pending = False
+
+    async def _reset_capture_source():
+        nonlocal _vad_pre_generation, _vad_recognition_paused, _vad_recognition_has_audio
+        # A resume already in flight must not release buffered audio from the old source.
+        _clear_vad_buffers()
+        _drain_send_queue(send_queue)
+        async with state.self_asr_control:
+            same_session = _flip_generation_current(_vad_pre_generation)
+            finalize = same_session and _vad_recognition_has_audio
+            _vad_recognition_paused = same_session and _vad_recognition_paused
+            _vad_pre_generation = state.bump_audio_send_generation()
+            _drain_send_queue(send_queue)
+            _vad_recognition_has_audio = False
+            state._vad_pending_samples = None
+            state._vad_was_speaking = False
+            if state.vad_processor is not None:
+                state.vad_processor.reset()
+            if finalize and _vad_rolls_recognition_session:
+                # Finish the utterance after any in-flight send. The first
+                # eligible audio on the new source must pass through resume.
+                _vad_recognition_paused = True
+                await _run_recognizer_control_async(
+                    state, recognizer or state.recognition_instance, 'pause', generation=_vad_pre_generation,
+                )
+
     async def _vad_pause_flip(generation: int) -> None:
         """下降沿翻转：排空发送队列（带超时）后结束当前 Recognition 会话。"""
-        nonlocal _vad_recognition_paused, _vad_recognition_has_audio
+        nonlocal _vad_recognition_paused, _vad_recognition_has_audio, _vad_resume_pending
         if not _vad_recognition_has_audio:
             # 登记后前序动作已重置会话：没有待结束的音频
             return
@@ -624,6 +677,8 @@ async def audio_capture_task(state, recognizer=None):
                 timeout=SEND_QUEUE_JOIN_TIMEOUT_SECONDS,
             )
         except asyncio.TimeoutError:
+            if not _flip_generation_current(generation):
+                return
             # 排空超时（发送阻塞在半死连接上）：丢弃余量继续，
             # 避免无限等待卡死翻转任务
             dropped = _drain_send_queue(send_queue)
@@ -632,44 +687,48 @@ async def audio_capture_task(state, recognizer=None):
                 f'{SEND_QUEUE_JOIN_TIMEOUT_SECONDS:.0f}s 未排空，'
                 f'丢弃余量 {dropped} 项后继续结束会话'
             )
-        if not _flip_generation_current(generation):
-            return
-        paused = await _run_recognizer_control_async(
-            state, recognizer or state.recognition_instance, 'pause', generation=generation,
-        )
-        if not _flip_generation_current(generation):
-            return
-        _vad_recognition_paused = paused
-        if paused:
-            _vad_recognition_has_audio = False
-            print('[VAD] ■ DashScope Recognition 当前会话已结束')
-        elif _vad_end_burst.total_bytes:
-            # 生命周期切换失败时保留合成静音作为降级路径。
-            await send_queue.put((generation, _vad_end_burst))
+        async with state.self_asr_control:
+            if not _flip_generation_current(generation):
+                return
+            paused = await _run_recognizer_control_async(
+                state, recognizer or state.recognition_instance, 'pause', generation=generation,
+            )
+            if not _flip_generation_current(generation):
+                return
+            _vad_recognition_paused = paused
+            if paused:
+                _vad_recognition_has_audio = False
+            else:
+                if _vad_end_burst.total_bytes:
+                    _enqueue_send(generation, _vad_end_burst)
+                if _vad_resume_pending:
+                    _vad_resume_pending = False
+                    _vad_flush_buffered_speech(generation)
 
     async def _vad_resume_flip(generation: int) -> None:
         """上升沿翻转：恢复会话并补发起声预缓冲与暂存帧。"""
         nonlocal _vad_recognition_paused, _vad_recognition_has_audio, _vad_resume_pending
-        if not _vad_recognition_paused:
-            # 前序 pause 失败或会话本就活动：无需 resume
-            return
-        resumed = await _run_recognizer_control_async(
-            state, recognizer or state.recognition_instance, 'resume', generation=generation,
-        )
-        if not _flip_generation_current(generation):
-            return
-        if not resumed:
-            # 重试：保留单一暂存流不动（pending 仍为 True，间隙帧继续入 hold，
-            # 时间序不乱），并让下一帧重新触发起声以便重试。
-            if state.vad_processor is not None:
-                state.vad_processor.reset()
-            state._vad_was_speaking = False
-            return
-        _vad_recognition_paused = False
-        _vad_recognition_has_audio = False
-        _vad_resume_pending = False
-        print('[VAD] ▶ DashScope Recognition 新会话已开始')
-        _vad_flush_buffered_speech(generation)
+        async with state.self_asr_control:
+            if not _vad_recognition_paused or not _flip_generation_current(generation):
+                return
+            resumed = await _run_recognizer_control_async(
+                state, recognizer or state.recognition_instance, 'resume', generation=generation,
+            )
+            if not _flip_generation_current(generation):
+                return
+            if not resumed:
+                # Keep buffered speech in order while waiting for another resume attempt.
+                if state.vad_enabled and state.vad_processor is not None:
+                    state.vad_processor.reset()
+                else:
+                    _vad_resume_pending = False
+                state._vad_was_speaking = False
+                return
+            _vad_recognition_paused = False
+            _vad_recognition_has_audio = False
+            _vad_resume_pending = False
+            print('[VAD] ▶ DashScope Recognition 新会话已开始')
+            _vad_flush_buffered_speech(generation)
 
     async def _vad_session_flip_loop() -> None:
         """串行执行 DashScope 系会话翻转，不阻塞采集主循环。"""
@@ -708,51 +767,43 @@ async def audio_capture_task(state, recognizer=None):
 
     try:
         while not state.stop_event.is_set():
-            if getattr(state, '_audio_hotplug_enabled', False) is True:
-                previous_stream = state.stream
-                ready = await maintain_audio_source(state)
-                if state.stream is not previous_stream:
-                    # Do not carry partial PCM/VAD context across microphones.
-                    _vad_pre_buffer.clear()
-                    state._vad_pending_samples = None
-                    if state.vad_processor is not None:
-                        state.vad_processor.reset()
-                    state._vad_was_speaking = False
-                if not ready:
-                    await asyncio.sleep(0.1)
-                    continue
+            state.mic_device_changed.clear()
+            if not await maintain_audio_source(state, before_close=_reset_capture_source):
+                delay = max(0.0, state._audio_next_device_check - time.monotonic())
+                try:
+                    await asyncio.wait_for(state.mic_device_changed.wait(), timeout=delay)
+                except asyncio.TimeoutError:
+                    pass
+                continue
             # 始终读取音频数据,避免缓冲区积压
             read_generation = getattr(state, 'audio_send_generation', 0)
+            read_selection = _configured_mic()
+            if read_selection != state._audio_selection:
+                continue
             data = await read_audio_data(state)
             if data is None:
-                if getattr(state, '_audio_hotplug_enabled', False) is True:
-                    await close_audio_stream(state)
-                    _vad_pre_buffer.clear()
-                    state._vad_pending_samples = None
-                    if state.vad_processor is not None:
-                        state.vad_processor.reset()
-                    state._vad_was_speaking = False
-                    await asyncio.sleep(0.1)
-                    continue
-                break
+                await _reset_capture_source()
+                await close_audio_stream(state)
+                state._audio_next_device_check = time.monotonic() + MIC_DEVICE_RETRY_SECONDS
+                continue
+            if read_selection != _configured_mic():
+                continue
             # 会话代次变化（开麦/闭麦/切后端）：清空预缓冲，避免跨会话补发旧音频
             _generation = getattr(state, 'audio_send_generation', 0)
             if _generation != _vad_pre_generation:
                 _vad_pre_generation = _generation
-                _vad_pre_buffer.clear()
-                _vad_resume_hold.clear()
+                _clear_vad_buffers()
                 _vad_recognition_paused = False
                 _vad_recognition_has_audio = False
-                _vad_resume_pending = False
                 if not getattr(state, 'self_enabled', True):
                     _drain_send_queue(send_queue)
                     resampler = state.resampler
                     if resampler is not None:
                         resampler.reset()
-                if vad_backend != state.current_asr_backend:
-                    vad_backend = state.current_asr_backend
-                    _vad_rolls_recognition_session = vad_backend in DASHSCOPE_SERVER_VAD_BACKENDS
-                    _vad_end_burst = _make_silence_burst(_vad_gate_tail_seconds(vad_backend), config.SAMPLE_RATE)
+            if vad_backend != state.current_asr_backend:
+                vad_backend = state.current_asr_backend
+                _vad_rolls_recognition_session = vad_backend in DASHSCOPE_SERVER_VAD_BACKENDS
+                _vad_end_burst = _make_silence_burst(_vad_gate_tail_seconds(vad_backend), config.SAMPLE_RATE)
 
             if not data or not getattr(state, 'self_enabled', True) or read_generation != _generation:
                 await asyncio.sleep(0.001)
@@ -835,20 +886,18 @@ async def audio_capture_task(state, recognizer=None):
             # 说话结束瞬间的补发静音帧见上方 SPEECH→SILENCE 转换处理
             if state.recognition_active:
                 _gating_active = state.vad_enabled and state.vad_processor is not None
-                _should_send = True
-                if _gating_active:
-                    _should_send = (
-                        state.vad_processor.is_speaking
-                        and not _vad_recognition_paused
-                    )
+                if not _gating_active and _vad_recognition_paused and not _vad_resume_pending:
+                    _vad_resume_pending = True
+                    _vad_flip_actions.append((_generation, 'resume'))
+                    _vad_flip_wake.set()
+                _should_send = not _vad_recognition_paused and (
+                    not _gating_active or state.vad_processor.is_speaking
+                )
                 _hold_for_resume = (
-                    _gating_active
-                    and not _should_send
-                    and _vad_rolls_recognition_session
-                    and _vad_recognition_paused
+                    _vad_recognition_paused
                     and (
                         _vad_resume_pending
-                        or state.vad_processor.is_speaking
+                        or (_gating_active and state.vad_processor.is_speaking)
                     )
                 )
                 if _hold_for_resume:

@@ -132,7 +132,7 @@
 
   <div class="box-border w-full flex flex-col gap-[6px]" id="fg-mic-device">
     <label class="text-[12.5px] leading-normal text-[#3F5B49] font-[Geist,system-ui,sans-serif] font-medium text-left" data-i18n="label.micDevice" for="mic-device">label.micDevice</label>
-    <select class="box-border w-full h-[36px] px-[11px] bg-[#FFFFFF] [outline:1px_solid_#CBD9C7] [outline-offset:-0.5px] rounded-[4px] text-[13px] leading-normal text-[#12261A] font-[Geist,system-ui,sans-serif] placeholder:text-[#9AAFA1] focus:[outline:1.5px_solid_#1F7A4D] appearance-none pr-[30px]" id="mic-device" onchange="onSettingChange(this)" data-restart-required="true"><option value="" data-i18n="option.systemDefault">option.systemDefault</option></select>
+    <select class="box-border w-full h-[36px] px-[11px] bg-[#FFFFFF] [outline:1px_solid_#CBD9C7] [outline-offset:-0.5px] rounded-[4px] text-[13px] leading-normal text-[#12261A] font-[Geist,system-ui,sans-serif] placeholder:text-[#9AAFA1] focus:[outline:1.5px_solid_#1F7A4D] appearance-none pr-[30px]" id="mic-device" onchange="onMicDeviceChange(this)"><option value="" data-i18n="option.systemDefault">option.systemDefault</option></select>
   </div>
   <div class="box-border w-full flex flex-col gap-[6px]">
     <label class="flex items-center gap-[8px] text-[12.5px] font-medium text-[#3F5B49]" for="mic-auto-gain">
@@ -530,6 +530,10 @@
 </label>
 </div>
 </div>
+<div class="flex flex-wrap items-center gap-[12px]">
+  <button type="button" disabled class="box-border h-[34px] px-[13px] inline-flex items-center justify-center gap-[6px] bg-[#FFFFFF] [outline:1px_solid_#CBD9C7] [outline-offset:-0.5px] rounded-[4px] text-[12.5px] leading-none text-[#3F5B49] font-[Geist,system-ui,sans-serif] font-medium cursor-pointer" id="bailian-test-btn" onclick="GanlanApiMode.testApi('bailian')" data-i18n="btn.testCustomApi">btn.testCustomApi</button>
+  <span class="text-[11.5px]/[16px] text-[#7C9285] font-[Geist,system-ui,sans-serif] font-normal text-left" id="bailian-test-result" aria-live="polite"></span>
+</div>
 <div class="api-fixed-url"><svg viewBox="0 0 24 24" class="" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="4" y="11" width="16" height="10" rx="2"/><path d="M8 11V7a4 4 0 0 1 8 0v4"/></svg><span data-i18n="api.bailian.address">api.bailian.address</span><code id="bailian-address">dashscope.aliyuncs.com</code><span class="api-fixed-tag" data-i18n="api.bailian.fixed">api.bailian.fixed</span></div>
 <div class="api-sub" data-api-sub="models">
 <div class="api-sub-head collapsible-header" onclick="toggleCollapsible('bailian-models')">
@@ -652,10 +656,13 @@
           <input type="text" class="box-border mt-[4px] w-full h-[36px] px-[11px] [outline:1px_solid_#CBD9C7] rounded-[4px] text-[13px]" id="screen-ocr-model" value="qwen3.5-ocr" autocomplete="off" spellcheck="false">
         </label>
       </div>
-      <label class="text-[12.5px] text-[#3F5B49] font-medium" for="screen-ocr-api-key" data-i18n="label.screenOcrKey">label.screenOcrKey</label>
-      <div class="relative w-full">
-        <input type="password" class="box-border w-full h-[36px] pl-[11px] pr-[34px] [outline:1px_solid_#CBD9C7] rounded-[4px] text-[13px]" id="screen-ocr-api-key" autocomplete="off">
-        <button type="button" class="secret-visibility-toggle absolute right-[8px] top-1/2 -translate-y-1/2 text-[#7C9285]" id="screen-ocr-api-key-visibility-toggle" data-target-input="screen-ocr-api-key" aria-label="Show key"><svg viewBox="0 0 24 24" class="w-[15px] h-[15px]" fill="none" stroke="currentColor" stroke-width="2"><path d="M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7S2 12 2 12z"/><circle cx="12" cy="12" r="3"/></svg></button>
+      <button type="button" class="quiet-button self-start" id="bailian-ocr-key-toggle" aria-controls="fg-screen-ocr-api-key" aria-expanded="false" data-i18n="api.ocrSeparateKey">使用独立 OCR Key</button>
+      <div id="fg-screen-ocr-api-key" hidden>
+        <label class="text-[12.5px] text-[#3F5B49] font-medium" for="screen-ocr-api-key" data-i18n="label.screenOcrKey">label.screenOcrKey</label>
+        <div class="relative w-full mt-[4px]">
+          <input type="password" class="box-border w-full h-[36px] pl-[11px] pr-[34px] [outline:1px_solid_#CBD9C7] rounded-[4px] text-[13px]" id="screen-ocr-api-key" autocomplete="off">
+          <button type="button" class="secret-visibility-toggle absolute right-[8px] top-1/2 -translate-y-1/2 text-[#7C9285]" id="screen-ocr-api-key-visibility-toggle" data-target-input="screen-ocr-api-key" aria-label="Show key"><svg viewBox="0 0 24 24" class="w-[15px] h-[15px]" fill="none" stroke="currentColor" stroke-width="2"><path d="M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7S2 12 2 12z"/><circle cx="12" cy="12" r="3"/></svg></button>
+        </div>
       </div>
       <p id="bailian-ocr-key-hint" class="m-0 text-[11.5px] text-[#7C9285]" data-i18n="api.ocrBailianKey">api.ocrBailianKey</p>
       <div class="flex flex-row items-center gap-[12px]">

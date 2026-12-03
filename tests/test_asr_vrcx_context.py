@@ -213,6 +213,75 @@ def test_dashscope_complete_and_close_notify_session_stop_once():
     assert callback.stopped == 2
 
 
+def test_empty_cloud_asr_diagnostics_count_only_session_metadata(monkeypatch, caplog):
+    from types import SimpleNamespace
+    from speech_recognizers import dashscope_speech_recognizer as dashscope_mod
+    from speech_recognizers import qwen_audio3_speech_recognizer as qwen_mod
+
+    class FakeRecognition:
+        def __init__(self, callback, **kwargs):
+            self.callback = callback
+            self._running = False
+
+        def start(self, **kwargs):
+            self._running = True
+            self.callback.on_open()
+
+        def stop(self):
+            self._running = False
+            self.callback.on_complete()
+            self.callback.on_close()
+
+        def _input_stream_cycle(self):
+            yield b'frame'
+            yield b'frame'
+
+    monkeypatch.setattr(dashscope_mod, 'Recognition', FakeRecognition)
+    monkeypatch.setattr(dashscope_mod, 'refresh_system_proxy_env', lambda: None)
+    monkeypatch.setattr(qwen_mod, 'refresh_system_proxy_env', lambda: None)
+    monkeypatch.setattr(dashscope_mod, '_last_empty_session_log', float('-inf'))
+    now = [100.0]
+    monkeypatch.setattr(dashscope_mod, 'time', SimpleNamespace(monotonic=lambda: now[0]))
+    received = []
+    callback = DummyCallback()
+    callback.on_result = received.append
+
+    def result(recognizer, sentence):
+        recognizer._adapter.on_event(SimpleNamespace(get_sentence=lambda: sentence))
+
+    def diagnostics():
+        return [record.getMessage() for record in caplog.records if record.name.endswith('.empty_session')]
+
+    dashscope = dashscope_mod.DashscopeSpeechRecognizer(callback)
+    dashscope.start()
+    list(dashscope._recognition._input_stream_cycle())
+    result(dashscope, None)
+    result(dashscope, {'text': '', 'end_time': None})
+    result(dashscope, {'text': '', 'end_time': 20})
+    dashscope.stop()
+    assert len(diagnostics()) == 1
+    assert 'sent_frames=2 server_ready=True empty=3 partial=1 final=1 reason=stop' in diagnostics()[0]
+
+    qwen = qwen_mod.QwenAudio3SpeechRecognizer(callback)
+    qwen.start()
+    qwen.stop()
+    assert len(diagnostics()) == 1
+
+    now[0] += dashscope_mod._EMPTY_SESSION_LOG_INTERVAL
+    qwen.start()
+    result(qwen, {'text': 'synthetic transcript', 'end_time': None})
+    qwen.stop()
+    assert len(received) == 1
+    assert len(diagnostics()) == 1
+
+    qwen.start()
+    qwen._recognition.callback.on_close()
+    qwen._recognition.callback.on_complete()
+    assert len(diagnostics()) == 2
+    assert 'sent_frames=0 server_ready=False empty=0 partial=0 final=0 reason=close' in diagnostics()[1]
+    assert 'synthetic transcript' not in caplog.text
+
+
 def test_qwen_audio3_stop_after_pause_is_idempotent(monkeypatch):
     """闭麦（pause 已停掉会话）后关闭服务不应再抛 InvalidParameter。"""
     import speech_recognizers.dashscope_speech_recognizer as dashscope_mod

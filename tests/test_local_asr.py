@@ -80,6 +80,56 @@ def test_missing_explicit_local_weights_never_select_cloud(monkeypatch, tmp_path
     create.assert_not_called()
 
 
+def test_auto_asr_switches_with_api_mode_and_preserves_explicit_choice(monkeypatch):
+    import main
+    from app_state import AppState
+    from ui import app as web
+
+    snapshot = web._snapshot_runtime_config()
+    monkeypatch.setattr(web, '_get_service_lifecycle', lambda: 'running')
+    state = AppState()
+    monkeypatch.setattr('app_state.get_state', lambda: state)
+    switch = Mock()
+    monkeypatch.setattr(main, 'submit_asr_switch', switch)
+    config.API_MODE = 'bailian'
+    config.PREFERRED_ASR_BACKEND = config.OTHERS_ASR_BACKEND = ''
+    config.CUSTOM_API_BASE_URL = 'https://example.invalid/v1'
+    client = web.app.test_client()
+    try:
+        def post(data):
+            assert client.post('/api/config', json=data).get_json()['success']
+
+        def assert_auto(backend):
+            assert client.get('/api/config').json['asr']['model'] == ''
+            models = client.get('/api/asr/models').json
+            assert (models['self_model'], models['others_model']) == ('', '')
+            assert (models['effective_self'], models['effective_others']) == (backend, backend)
+
+        assert_auto('qwen_audio3')
+        post({'api': {'mode': 'custom'}, 'asr': {'model': ''}})
+        assert_auto('custom_stt')
+        post({'api': {'mode': 'bailian'}})
+        assert_auto('qwen_audio3')
+        assert switch.call_count == 2
+        switch.assert_called_with('', '', endpoint_changed=False)
+
+        post({'asr': {'model': 'local:sensevoice'}})
+        switch.reset_mock()
+        post({'api': {'mode': 'custom'}})
+        models = client.get('/api/asr/models').json
+        assert models['self_model'] == models['effective_others'] == 'local:sensevoice'
+        switch.assert_not_called()
+
+        post({'asr': {'model': ''}})
+        switch.side_effect = RuntimeError('switch failed')
+        rejected = client.post('/api/config', json={'api': {'mode': 'bailian'}})
+        assert rejected.json['message_id'] == 'msg.asrSwitchFailed'
+        assert config.API_MODE == 'custom'
+        assert_auto('custom_stt')
+    finally:
+        web._restore_runtime_config(snapshot)
+
+
 @pytest.mark.parametrize("failure", [None, "self_load", "others_start"])
 def test_running_asr_switch_waits_and_rolls_back_all_lanes(monkeypatch, failure):
     import main

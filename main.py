@@ -13,6 +13,7 @@ import time
 import logging
 import signal
 import asyncio
+from contextlib import nullcontext
 from typing import Callable, Optional
 
 # Allow PyTorch and DirectML/ONNX stacks to coexist in one process.
@@ -58,7 +59,7 @@ from streaming_translation.pipeline import (
     _is_primary_config_changed as _is_primary_translator_config_changed,
     close_local_translation,
 )
-from audio_capture import init_audio_stream, close_audio_stream, audio_capture_task
+from audio_capture import maintain_audio_source, close_audio_stream, audio_capture_task
 from recognition_handler import (
     VRChatRecognitionCallback,
     PAUSE_RESUME_BACKENDS,
@@ -709,7 +710,9 @@ async def _setup_self_mode(state) -> None:
 
     state.ensure_audio_executor()
     state.ensure_asr_send_executor()
-    await init_audio_stream(state)
+    # The capture loop retries unavailable inputs while the self mode stays running.
+    state._audio_selection = None
+    await maintain_audio_source(state)
 
     await apply_vrc_mic_sync(state)
 
@@ -1001,7 +1004,9 @@ def _set_lane_gate(state, mode, enabled):
         osc_manager.cancel_pending_typing_text()
         generation = state.audio_send_generation
         asyncio.create_task(osc_manager.set_typing(
-            False, guard=lambda: generation == state.audio_send_generation and not state.recognition_active,
+            False, guard=lambda: nullcontext(
+                generation == state.audio_send_generation and not state.recognition_active
+            ),
         ))
     else:
         if state.set_others_asr_enabled is not None:

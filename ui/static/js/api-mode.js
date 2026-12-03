@@ -57,7 +57,9 @@
 
     let mode = 'bailian';
     let ready = false;
+    let testingBailian = false;
     let ocrKeyMode;
+    let bailianOcrKeyExpanded = false;
 
     function isDashscopeUrl(url) {
         return /^https?:\/\/dashscope(-intl)?\.aliyuncs\.com\b/i.test(String(url || '').trim());
@@ -80,6 +82,7 @@
         if (!input || ocrKeyMode === mode) return;
         input.value = localStorage.getItem(ocrKeyStorage()) ?? '';
         input.type = 'password';
+        bailianOcrKeyExpanded = mode === 'bailian' && Boolean(input.value.trim());
         ocrKeyMode = mode;
         window.updateSecretVisibilityToggleState?.(byId('screen-ocr-api-key-visibility-toggle'), input);
     }
@@ -197,6 +200,7 @@
     }
 
     function summarize() {
+        updateBailianTestButton();
         const llmModel = val('bailian-llm-model') || DEFAULT_MODELS.llm;
         const asrModel = val('qwen-audio3-model') || DEFAULT_MODELS.asr;
         const modelsSummary = byId('bailian-models-summary');
@@ -239,6 +243,8 @@
             'spatial-ocr-local-hint': !local,
             'fg-bailian-ocr-model': !bailian,
             'fg-custom-ocr-model': bailian,
+            'bailian-ocr-key-toggle': !bailian,
+            'fg-screen-ocr-api-key': bailian && !bailianOcrKeyExpanded,
             'bailian-ocr-key-hint': !bailian,
         };
         Object.entries(visibility).forEach(([id, hidden]) => {
@@ -246,6 +252,7 @@
             if (el) el.hidden = hidden;
         });
         const summary = byId('api-sub-ocr-summary');
+        byId('bailian-ocr-key-toggle')?.setAttribute('aria-expanded', String(bailianOcrKeyExpanded));
         const test = byId('ocr-test-btn');
         const complete = Boolean(plan.ocr.baseUrl && plan.ocr.model && (plan.ocr.key || (bailian && plan.dashscopeKey)));
         if (summary) summary.textContent = local ? t('api.ocrLocal') : plan.ocr.model || t('api.status.notSet');
@@ -282,6 +289,7 @@
 
     function afterChange() {
         syncAsrPanels();
+        window.renderLocalAsrStatus?.();
         if (typeof window.updateDashscopeKeyFieldState === 'function') window.updateDashscopeKeyFieldState();
         if (typeof window.onSettingChange === 'function') window.onSettingChange();
     }
@@ -294,6 +302,7 @@
         render(options.animate !== false && changed);
         if (changed && options.user) {
             if (mode === 'custom') collapseSubsByCompleteness();
+            else if (val('dashscope-api-key')) setCollapsed('api-sub-ocr', true);
             afterChange();
         }
     }
@@ -322,6 +331,7 @@
         render(false);
         setCollapsed('bailian-models', true);
         collapseSubsByCompleteness();
+        if (mode === 'bailian' && val('dashscope-api-key')) setCollapsed('api-sub-ocr', true);
         setCollapsed('api-keys', modeComplete());
         if (pendingModelUpgrade) {
             pendingModelUpgrade = false;
@@ -495,17 +505,27 @@
         if (typeof window.showMessage === 'function') window.showMessage(t('api.msg.modelsReset'), 'success');
     }
 
-    /**
-     * 「测试连通性」：asr 发半秒静音到 /audio/transcriptions，llm 发一句 ping。
-     * 语音识别只在兼容模式里有按钮；翻译按当前模式实际用的地址和 Key 测。
-     */
+    function updateBailianTestButton() {
+        const button = byId('bailian-test-btn');
+        if (button) button.disabled = testingBailian || !val('dashscope-api-key');
+    }
+
     async function testApi(kind) {
+        const bailian = kind === 'bailian';
         const out = byId(kind === 'asr' ? 'custom-api-test-result' : `${kind}-test-result`);
-        const plan = effective();
-        const target = kind === 'asr'
-            ? { baseUrl: val('custom-api-base-url'), key: val('custom-api-key'), model: val('custom-api-model') }
-            : kind === 'ocr' ? plan.ocr : plan.llm;
-        const body = { kind, base_url: target.baseUrl, api_key: target.key, model: target.model };
+        const plan = bailian ? null : effective();
+        let target;
+        if (bailian) {
+            target = { baseUrl: bailianBaseUrl(), key: val('dashscope-api-key'), model: val('bailian-llm-model') || DEFAULT_MODELS.llm };
+            if (testingBailian || !target.key) return;
+            testingBailian = true;
+            updateBailianTestButton();
+        } else if (kind === 'asr') {
+            target = { baseUrl: val('custom-api-base-url'), key: val('custom-api-key'), model: val('custom-api-model') };
+        } else {
+            target = kind === 'ocr' ? plan.ocr : plan.llm;
+        }
+        const body = { kind: bailian ? 'llm' : kind, base_url: target.baseUrl, api_key: target.key, model: target.model };
         if (kind === 'ocr') Object.assign(body, { mode: plan.mode, dashscope_key: plan.dashscopeKey });
         if (out) {
             out.style.removeProperty('color');
@@ -530,15 +550,29 @@
             } else {
                 out.classList.add('api-test-fail');
                 const code = data.status_code ? `HTTP ${data.status_code}` : '';
-                const message = kind === 'ocr'
-                    ? t(data.error_code === 'ocr_probe_mismatch' ? 'api.ocrProbeMismatch' : 'api.ocrProbeFailed')
-                    : (data.message || data.snippet || '').slice(0, 120);
+                let message;
+                if (bailian) {
+                    const endpoint = new URL(target.baseUrl).hostname;
+                    message = t(data.status_code === 401 ? 'api.bailian.unauthorized' : 'api.bailian.testFailed', { endpoint });
+                } else if (kind === 'ocr') {
+                    message = t(data.error_code === 'ocr_probe_mismatch' ? 'api.ocrProbeMismatch' : 'api.ocrProbeFailed');
+                } else {
+                    message = (data.message || data.snippet || '').slice(0, 120);
+                }
                 out.textContent = `✗ ${code} ${message}`;
             }
         } catch (err) {
             if (out) {
                 out.classList.add('api-test-fail');
-                out.textContent = `✗ ${kind === 'ocr' ? t('api.ocrProbeFailed') : (err.message || err)}`;
+                const message = bailian
+                    ? t('api.bailian.testFailed', { endpoint: new URL(target.baseUrl).hostname })
+                    : kind === 'ocr' ? t('api.ocrProbeFailed') : (err.message || err);
+                out.textContent = `✗ ${message}`;
+            }
+        } finally {
+            if (bailian) {
+                testingBailian = false;
+                updateBailianTestButton();
             }
         }
     }
@@ -557,8 +591,13 @@
     // 填的时候更新右边的「已填写 / 未填写」
     byId('api-keys')?.addEventListener('input', () => { if (ready) summarize(); });
     byId('api-keys')?.addEventListener('change', () => { if (ready) summarize(); });
+    byId('dashscope-api-key')?.addEventListener('input', updateBailianTestButton);
     ['bailian-llm-model', 'bailian-ocr-model', 'screen-ocr-base-url', 'screen-ocr-model'].forEach((id) => {
         byId(id)?.addEventListener('change', () => afterChange());
+    });
+    byId('bailian-ocr-key-toggle')?.addEventListener('click', () => {
+        bailianOcrKeyExpanded = !bailianOcrKeyExpanded;
+        renderOcr();
     });
     byId('screen-ocr-api-key')?.addEventListener('input', (event) => {
         localStorage.setItem(ocrKeyStorage(), event.target.value.trim());

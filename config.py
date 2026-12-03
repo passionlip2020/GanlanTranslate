@@ -2,6 +2,7 @@
 配置文件 - 统一管理所有配置项
 """
 import os
+import re
 import time
 from typing import Optional
 from shared.vrchat_text_limits import (
@@ -27,10 +28,10 @@ def _read_env_int(name: str, default: int, *, min_v: int = 1, max_v: int = 65535
         return default
 
 
-def _read_first_env(*names: str, default: str = '') -> str:
+def _read_first_env(*names: str, default: str = '', allow_empty: bool = False) -> str:
     for name in names:
         value = os.getenv(name)
-        if value is not None and value.strip():
+        if value is not None and (allow_empty or value.strip()):
             return value.strip()
     return default
 
@@ -75,9 +76,23 @@ def normalize_asr_model(value, legacy_engine=None, *, allow_follow=False):
     return model
 
 
+def auto_asr_model():
+    if API_MODE == 'bailian':
+        return 'qwen_audio3'
+    model = CUSTOM_API_MODEL.strip().lower()
+    if re.match(r'^https?://dashscope(?:-intl)?\.aliyuncs\.com\b', CUSTOM_API_BASE_URL.strip(), re.I):
+        if 'streaming' in model or 'realtime' in model:
+            if model.startswith('qwen3-asr-'):
+                return 'qwen'
+            if model.startswith('fun-asr-'):
+                return 'dashscope'
+            return 'qwen_audio3'
+    return 'custom_stt'
+
+
 def resolve_asr_model(model, *, international=None):
     """Resolve a model ID to the backend and its per-session local engine."""
-    model = normalize_asr_model(model or 'qwen_audio3')
+    model = normalize_asr_model(model, allow_follow=True) or auto_asr_model()
     if international is None:
         international = USE_INTERNATIONAL_ENDPOINT
     if model == 'dashscope' and international:
@@ -89,7 +104,7 @@ def resolve_asr_model(model, *, international=None):
 
 def selected_asr_models():
     try:
-        self_model = normalize_asr_model(PREFERRED_ASR_BACKEND or 'qwen_audio3')
+        self_model = normalize_asr_model(PREFERRED_ASR_BACKEND, allow_follow=True)
     except ValueError:
         self_model = 'qwen_audio3'
     try:
@@ -664,10 +679,10 @@ def apply_cli_env() -> None:
     )
     LOCAL_ASR_ENGINE = _read_first_env('LOCAL_ASR_ENGINE', default=LOCAL_ASR_ENGINE)
     PREFERRED_ASR_BACKEND = _read_first_env(
-        'ASR_MODEL', 'ASR_BACKEND', 'PREFERRED_ASR_BACKEND', default=PREFERRED_ASR_BACKEND
+        'ASR_MODEL', 'ASR_BACKEND', 'PREFERRED_ASR_BACKEND', default=PREFERRED_ASR_BACKEND, allow_empty=True
     )
     OTHERS_ASR_BACKEND = _read_first_env(
-        'OTHERS_ASR_MODEL', 'OTHERS_ASR_BACKEND', default=OTHERS_ASR_BACKEND
+        'OTHERS_ASR_MODEL', 'OTHERS_ASR_BACKEND', default=OTHERS_ASR_BACKEND, allow_empty=True
     )
     PREFERRED_ASR_BACKEND, OTHERS_ASR_BACKEND = selected_asr_models()
     SPATIAL_TARGET_LANGUAGE = _read_first_env(
@@ -804,7 +819,7 @@ def get_default_ui_config() -> dict:
         'toggles': {'self': True, 'others': True, 'screenshot': True},
         'sync_vrc_mic_state': False,
         'asr': {
-            'preferred_backend': 'qwen',
+            'model': '',
             'keepalive_interval': 30,
             'enable_hot_words': True,
             'use_international_endpoint': False,

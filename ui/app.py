@@ -549,17 +549,40 @@ def _asr_settings_from_payload(data):
     self_model, others_model = config.PREFERRED_ASR_BACKEND, config.OTHERS_ASR_BACKEND
     asr = data.get('asr') or {}
     others = data.get('others_translation') or {}
-    api_mode = (data.get('api') or {}).get('mode', data.get('API_MODE'))
     engine = (data.get('local_asr') or {}).get('engine') or data.get('LOCAL_ASR_ENGINE') or config.LOCAL_ASR_ENGINE
-    inferred = {'bailian': 'qwen_audio3', 'custom': 'custom_stt'}.get(api_mode, self_model)
-    legacy_self = data.get('ASR_MODEL', data.get('ASR_BACKEND', data.get('PREFERRED_ASR_BACKEND', inferred)))
+    legacy_self = data.get('ASR_MODEL', data.get('ASR_BACKEND', data.get('PREFERRED_ASR_BACKEND', self_model)))
     legacy_others = data.get('OTHERS_ASR_MODEL', data.get('OTHERS_ASR_BACKEND', others_model))
     self_model = asr.get('model', asr.get('preferred_backend', asr.get('asr_backend', legacy_self)))
     others_model = others.get('asr_model', others.get('asr_backend', legacy_others))
     return (
-        config.normalize_asr_model(self_model, engine),
+        config.normalize_asr_model(self_model, engine, allow_follow=True),
         config.normalize_asr_model(others_model, engine, allow_follow=True),
     )
+
+
+def _mic_device_only(data):
+    if not isinstance(data, dict) or data.keys() != {'mic_control'}:
+        return False
+    mic = data['mic_control']
+    return isinstance(mic, dict) and mic.keys() == {'mic_device_id'}
+
+
+def _valid_mic_device_id(value):
+    # Device IDs are opaque and the selected endpoint may be unplugged.
+    return value is None or (isinstance(value, str) and (
+        value == '' or (bool(value.strip()) and not any(ord(char) < 32 for char in value))
+    ))
+
+
+def _notify_mic_device_change(state):
+    loop = getattr(state, 'main_loop', None)
+    wake = getattr(state, 'mic_device_changed', None)
+    if loop is not None and wake is not None and not loop.is_closed():
+        try:
+            loop.call_soon_threadsafe(wake.set)
+        except RuntimeError:
+            if not loop.is_closed():
+                raise
 
 
 def update_config(config_data):
@@ -568,8 +591,20 @@ def update_config(config_data):
     from log_tools import redact
 
     with _config_write_lock:
+        if _mic_device_only(config_data):
+            value = config_data['mic_control']['mic_device_id']
+            if not _valid_mic_device_id(value):
+                return False, 'msg.invalidMicDevice', '无效的麦克风设备 ID'
+            token = value or None
+            if (config.MIC_DEVICE_ID, config.MIC_DEVICE_INDEX) != (token, None):
+                config.MIC_DEVICE_ID, config.MIC_DEVICE_INDEX = token, None
+                config.bump_config_applied_at_ms()
+                _notify_mic_device_change(get_state())
+            return True, 'msg.configUpdated', '配置已更新'
+
         snapshot = _snapshot_runtime_config()
-        old_models = config.selected_asr_models()
+        old_self, old_others = config.selected_asr_models()
+        old_selections = (config.resolve_asr_model(old_self), config.resolve_asr_model(old_others or old_self))
         try:
             self_model, others_model = _asr_settings_from_payload(config_data)
         except (AttributeError, TypeError, ValueError):
@@ -581,7 +616,8 @@ def update_config(config_data):
         endpoint_changed = config.USE_INTERNATIONAL_ENDPOINT != snapshot['USE_INTERNATIONAL_ENDPOINT']
         state = get_state()
         try:
-            if (self_model, others_model) != old_models or endpoint_changed:
+            selections = (config.resolve_asr_model(self_model), config.resolve_asr_model(others_model or self_model))
+            if selections != old_selections or endpoint_changed:
                 lifecycle = _get_service_lifecycle()
                 if lifecycle in {'starting', 'stopping'}:
                     raise RuntimeError('服务正在启动或停止，请稍后重试')
@@ -607,6 +643,8 @@ def update_config(config_data):
             confirm = (config_data.get('translation') or {}).get('self_confirm_before_send', config.SELF_CONFIRM_BEFORE_SEND)
             _set_self_confirm_mode(confirm, callback)
             config.bump_config_applied_at_ms()
+        if any(getattr(config, field) != snapshot[field] for field in ('MIC_DEVICE_ID', 'MIC_DEVICE_INDEX')):
+            _notify_mic_device_change(state)
         spatial_runtime.invalidate()
         if _get_service_lifecycle() == 'running' and getattr(state, 'main_loop', None):
             import main as main_module
@@ -673,6 +711,8 @@ def _update_config(config_data, self_model):
         mic = config_data.get('mic_control', {})
         if not isinstance(mic, dict):
             return False, 'msg.invalidMicGainSetting', 'mic_control must be an object'
+        if 'mic_device_id' in mic and not _valid_mic_device_id(mic['mic_device_id']):
+            return False, 'msg.invalidMicDevice', '无效的麦克风设备 ID'
         try:
             sync_mic = _mic_sync_setting(config_data, mic)
             toggles = _read_toggles(config_data.get('toggles', {}))
@@ -877,8 +917,7 @@ def _update_config(config_data, self_model):
             if 'enable_double_mute_clear' in mic:
                 config.ENABLE_DOUBLE_MUTE_CLEAR = bool(mic['enable_double_mute_clear'])
             if 'mic_device_id' in mic:
-                value = mic['mic_device_id']
-                config.MIC_DEVICE_ID = str(value) if value else None
+                config.MIC_DEVICE_ID = mic['mic_device_id'] or None
                 config.MIC_DEVICE_INDEX = None
             elif 'mic_device_index' in mic:
                 # 旧页面传来的设备序号：录音按设备 ID 选麦克风，序号对不上，
@@ -1275,15 +1314,14 @@ def get_local_asr_status():
 def _asr_models_payload():
     self_model, others_model = config.selected_asr_models()
     international = config.USE_INTERNATIONAL_ENDPOINT
+    effective_self = self_model or config.auto_asr_model()
+    effective_others = others_model or effective_self
     return {
         'success': True,
         'self_model': self_model,
         'others_model': others_model,
-        'effective_self': 'qwen_audio3' if self_model == 'dashscope' and international else self_model,
-        'effective_others': (
-            'qwen_audio3' if (others_model or self_model) == 'dashscope' and international
-            else others_model or self_model
-        ),
+        'effective_self': 'qwen_audio3' if effective_self == 'dashscope' and international else effective_self,
+        'effective_others': 'qwen_audio3' if effective_others == 'dashscope' and international else effective_others,
         'models': [
             {'id': model, 'available': not (
                 (model == 'dashscope' and international)
@@ -1363,7 +1401,7 @@ def update_config_api():
         if success:
             # 如果服务正在运行，通知主服务线程热应用运行时配置（无需重启识别线程）
             try:
-                if _get_service_lifecycle() == 'running' and service_loop is not None:
+                if not _mic_device_only(config_data) and _get_service_lifecycle() == 'running' and service_loop is not None:
                     import main as main_module
                     # 在主服务的事件循环线程安全地调度热更新操作
                     service_loop.call_soon_threadsafe(main_module.reinitialize_translator_compat)
@@ -1382,6 +1420,7 @@ def update_config_api():
                 'msg.invalidExtraBodyJson', 'msg.invalidSelfCorrectionMode', 'msg.invalidGlossaryFixSetting',
                 'msg.invalidSelfConfirmSetting', 'msg.selfConfirmUnsupported', 'msg.invalidAsrModel',
                 'msg.invalidMicGainSetting',
+                'msg.invalidMicDevice',
                 'msg.invalidToggleSetting',
             } else 500
             if message_id == 'msg.asrSwitchFailed':

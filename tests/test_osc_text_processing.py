@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import asyncio
 import time
-from unittest.mock import patch
+from unittest.mock import AsyncMock, Mock, patch
+
+import pytest
 
 from osc_manager import HistoryMessage, OSCManager, PRIORITY_HIGH, PRIORITY_LOW, QueuedMessage
 from text_processor import (
@@ -28,6 +30,42 @@ class _FakeIpcClient:
 
     async def send_message(self, text, ongoing):
         self.sent = (text, ongoing)
+
+
+@pytest.mark.parametrize('delegated', [False, True])
+@pytest.mark.parametrize('invalidated_by', [None, 'generation', 'recognition'])
+def test_stopping_self_clears_typing_only_for_current_generation(monkeypatch, delegated, invalidated_by):
+    import main
+    from app_state import AppState
+    from ipc_client import IPCClient
+
+    manager = OSCManager()
+    send_osc = Mock()
+    monkeypatch.setattr(manager, 'set_typing_sync', send_osc)
+    monkeypatch.setattr(main, '_sync_subtitles_to_module', Mock())
+
+    async def run():
+        writer = Mock(drain=AsyncMock())
+        ipc = IPCClient() if delegated else None
+        if ipc:
+            monkeypatch.setattr(ipc, 'is_connected', lambda: True)
+            monkeypatch.setattr(ipc, 'is_delegate_osc_enabled', lambda: True)
+            ipc._writer = writer
+        monkeypatch.setattr(manager, '_ipc_client', ipc)
+        state = AppState()
+        tasks = []
+        create_task = asyncio.create_task
+        with patch('main.asyncio.create_task', side_effect=lambda coro: tasks.append(create_task(coro))):
+            main._set_lane_gate(state, 'self', False)
+            if invalidated_by == 'generation':
+                state.bump_audio_send_generation()
+            elif invalidated_by == 'recognition':
+                state.recognition_active = True
+        await asyncio.gather(*tasks)
+        assert writer.write.call_count == int(delegated and invalidated_by is None)
+        assert send_osc.call_count == int(not delegated and invalidated_by is None)
+
+    asyncio.run(run())
 
 
 def test_truncate_preserves_direction_isolate_and_counts_controls():
