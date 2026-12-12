@@ -11,6 +11,7 @@ from typing import Optional
 from uuid import uuid4
 
 import config
+from app_state import AppState
 from osc_manager import osc_manager
 import self_correction as correction
 import self_dictation
@@ -749,6 +750,14 @@ class VRChatRecognitionCallback(SpeechRecognitionCallback):
             return build_dual_output_display(visible_lines[0], None)
         return None
 
+    def _create_output_task(self, coroutine) -> None:
+        if self._closed or (isinstance(self.state, AppState) and not self.state.accepting_runtime_work):
+            coroutine.close()
+            return
+        task = asyncio.create_task(coroutine)
+        if isinstance(self.state, AppState):
+            self.state.track_runtime_task(task)
+
     def _cancel_partial_debounce(self) -> None:
         """取消尚未触发的流式翻译消抖定时器。"""
 
@@ -852,7 +861,7 @@ class VRChatRecognitionCallback(SpeechRecognitionCallback):
                 request_id, finalized_seq, final_output_version, session_generation,
             ):
                 return
-            asyncio.create_task(
+            self._create_output_task(
                 self._translate_partial_task(
                     segment,
                     request_id,
@@ -894,7 +903,7 @@ class VRChatRecognitionCallback(SpeechRecognitionCallback):
             return False
 
         def _dispatch() -> None:
-            asyncio.create_task(
+            self._create_output_task(
                 self._translate_final_task(
                     text=text,
                     source_lang=source_lang,
@@ -1497,7 +1506,7 @@ class VRChatRecognitionCallback(SpeechRecognitionCallback):
         if self.loop is None or not self.loop.is_running():
             return False
         try:
-            self.loop.call_soon_threadsafe(lambda: asyncio.create_task(work(*args)))
+            self.loop.call_soon_threadsafe(lambda: self._create_output_task(work(*args)))
             return True
         except RuntimeError:
             return False

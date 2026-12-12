@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 import os
+from dataclasses import dataclass
 from functools import lru_cache
 
 import numpy as np
 from PIL import Image, ImageDraw, ImageFont
 
 from vr_overlay import hud_art as hud
+from vr_overlay import spatial_reading
 from vr_overlay.settings import DEFAULTS, LIMITS, MOUNTS
 from vr_overlay.strings import normalize, translator
 
@@ -151,13 +153,15 @@ def wrap(text: str, size: int, max_width: float, bold: bool = False, max_lines: 
             line, width = '', 0.0
             token = token.lstrip()
             w = text_width(token, size, bold)
-        while w > max_width and len(token) > 1:   # 超长单词硬切
-            cut = len(token)
-            while cut > 1 and text_width(token[:cut], size, bold) > max_width:
-                cut -= 1
-            lines.append(token[:cut])
-            token = token[cut:]
-            w = text_width(token, size, bold)
+        if w > max_width and len(token) > 1:   # 超长单词硬切
+            start, w = 0, 0
+            for i, ch in enumerate(token):
+                advance = _char_width(ch, _px(size), bold)
+                if i > start and w + advance > max_width:
+                    lines.append(token[start:i])
+                    start, w = i, 0
+                w += advance
+            token = token[start:]
         line += token
         width += w
     if line or not lines:
@@ -467,10 +471,11 @@ def adjust_groups(mount):
 UNIFIED_SIZE = (1024, 880)
 SELF_TRANSLATION_FIELDS = ('original', 'translated', 'reverse_translated')
 UNIFIED_BUTTONS = {
-    'confirm': (24, 808, 195, 868),
-    'clear': (207, 808, 365, 868),
-    'undo': (377, 808, 541, 868),
-    'mode': (620, 808, 1000, 868),
+    'confirm': (24, 808, 180, 868),
+    'clear': (192, 808, 342, 868),
+    'undo': (354, 808, 516, 868),
+    'reverse': (528, 808, 736, 868),
+    'mode': (748, 808, 1000, 868),
     'lock': (560, 16, 698, 68),
     'settings': (708, 16, 868, 68),
     'hide': (878, 16, 1000, 68),
@@ -806,6 +811,9 @@ def unified_view(payload, ui_lang, scale, scroll, self_page, *, mount=None, spac
     pending = section.get('pending') or ''
     correction = section.get('pending_correction') or {}
     conn_mode = payload.get('self_confirm_mode')
+    reverse_mode = payload.get('reverse_translation_enabled')
+    link = link_state or {}
+    busy = link.get('busy') or ()
     supported = payload.get('self_confirm_supported', True)
     status = section.get('confirm_status')
     dictation = section.get('dictation_status') or 'idle'
@@ -830,7 +838,8 @@ def unified_view(payload, ui_lang, scale, scroll, self_page, *, mount=None, spac
         for entry in entries:
             own_rows += _unified_rows(entry.get('original'), small, hud.SLATE)
             own_rows += _unified_rows(entry.get('translated'), big, hud.WHITE)
-            own_rows += _unified_rows(entry.get('reverse_translated'), small, hud.REVERSE)
+            if reverse_mode is not False:
+                own_rows += _unified_rows(entry.get('reverse_translated'), small, hud.REVERSE)
     if not own_rows:
         own_rows = _unified_rows(t('wrist.micOff' if section.get('mic_open') is False else 'wrist.selfEmpty'),
                                  small, hud.SLATE)
@@ -870,9 +879,14 @@ def unified_view(payload, ui_lang, scale, scroll, self_page, *, mount=None, spac
     button('clear', t('confirm.clear'), ('pending', 'clear', *target) if editable else None)
     button('undo', t('confirm.undo'),
            ('pending', 'undo', *target) if editable and correction.get('can_undo') else None)
-    button('mode', t('hud.confirm') if supported else t('confirm.unsupported'),
+    reverse_busy = 'reverse-translation-mode' in busy
+    button('reverse', t('hud.reverse') + ('…' if reverse_busy else ''),
+           ('reverse_mode', not reverse_mode) if type(reverse_mode) is bool and not reverse_busy else None,
+           bool(reverse_mode))
+    button('mode', t('hud.confirm') if supported else t('hud.confirmUnavailable'),
            ('confirm_mode', not conn_mode)
-           if dictation == 'idle' and (supported or conn_mode) and conn_mode is not None else None,
+           if dictation == 'idle' and (supported or conn_mode) and conn_mode is not None
+           and 'self-confirm-mode' not in busy else None,
            bool(conn_mode))
     if mount == 'space':
         button('lock', t('unified.locked' if space_locked else 'unified.lock'), ('lock',), space_locked)
@@ -886,9 +900,7 @@ def unified_view(payload, ui_lang, scale, scroll, self_page, *, mount=None, spac
                supported and self_running and dictation != 'thinking') else None,
            dictation == 'listening')
     boxes = {key: UNIFIED_BUTTONS[key] for key in actions}
-    link = link_state or {}
-    header = _header(payload, settings_data or {}, t, link.get('connected', bool(payload)),
-                     link.get('busy') or (), actions, boxes)
+    header = _header(payload, settings_data or {}, t, link.get('connected', bool(payload)), busy, actions, boxes)
     return {
         'mode': 'subtitles',
         'header': header,
@@ -901,6 +913,7 @@ def unified_view(payload, ui_lang, scale, scroll, self_page, *, mount=None, spac
         'titles': (t('unified.others'), t('hud.draft' if draft_active else 'unified.self')),
         'status': t(message) if message else '',
         'upper': upper[page_index][0], 'badges': upper[page_index][1], 'own': own[si], 'buttons': actions,
+        'kinds': {'reverse': 'switch', 'mode': 'switch'},
         'button_boxes': boxes, 'hits': _hit_boxes(actions, boxes),
         'pages': ((page_index, len(upper)), (si, len(own))),
         'bg_alpha': bg_alpha, 'ui_lang': ui_lang,
@@ -1045,7 +1058,7 @@ def _paint_buttons(image, view, hover, opacity=1.0):
             alpha = max(alpha, 0.85)
         if alpha:
             box = view['button_boxes'][key]
-            kind = 'switch' if key == 'mode' else view.get('kinds', {}).get(key, 'pill')
+            kind = view.get('kinds', {}).get(key, 'pill')
             tile = _button_image(key, item, box, kind, hover)
             image.alpha_composite(_fade(tile, alpha), box[:2])
 
@@ -1219,15 +1232,21 @@ def render_spatial_status(message, progress=None):
 _SPATIAL_HIGHLIGHT = hud.MINT
 
 
-def _spatial_text_card(width, height, text, opacity, font_scale, *, highlighted=False):
-    card = Image.new('RGBA', (width, height))
-    draw = ImageDraw.Draw(card)
+def spatial_texture_size(width, height):
+    resolution = 1920 / max(width, height)
+    return max(64, round(width * resolution)), max(64, round(height * resolution))
+
+
+def spatial_quad_metrics(points):
+    edges = np.linalg.norm(points - np.roll(points, -1, axis=0), axis=1)
+    top, right, bottom, left = edges
+    return edges, min(1920, round(max(top, bottom))), min(1920, round(max(right, left)))
+
+
+@lru_cache(maxsize=512)
+def spatial_card_metrics(width, height, text, font_scale):
     inset = max(1, min(4, height // 14, width // 14))
     pad = inset + max(2, min(12, height // 10, width // 8))
-    background = hud.CARD if highlighted else hud.SHELL
-    _plate(draw, (inset, inset, width - inset, height - inset), max(2, min(16, height // 4)),
-           (*background[:3], round(opacity * 255)), hud.MINT if highlighted else hud.EDGE,
-           4 if highlighted else 2)
     available_width, available_height = width - 2 * pad, height - 2 * pad
     text = text[:600]
     size = max(8, min(120, round(height * 0.63 * font_scale)))
@@ -1239,6 +1258,27 @@ def _spatial_text_card(width, height, text, opacity, font_scale, *, highlighted=
     size = max(8, size)
     line_count = max(1, available_height // line_height(size))
     lines = wrap(text, size, available_width, bold=True, max_lines=line_count)
+    return inset, pad, size, lines
+
+
+def spatial_card_geometry(blocks, original, texture_size, font_scale):
+    edges, heights, fonts = [], [], []
+    for quad, source, translation in blocks:
+        lengths, width, height = spatial_quad_metrics(np.asarray(quad) * texture_size)
+        edges.append(lengths)
+        heights.append(height)
+        fonts.append(spatial_card_metrics(width, height, (source if original else translation)[:600], font_scale)[2])
+    return spatial_reading.CardGeometry.from_cards([b[0] for b in blocks], texture_size, edges, heights, fonts)
+
+
+def _spatial_text_card(width, height, text, opacity, font_scale, *, highlighted=False):
+    card = Image.new('RGBA', (width, height))
+    draw = ImageDraw.Draw(card)
+    inset, pad, size, lines = spatial_card_metrics(width, height, text[:600], font_scale)
+    background = hud.CARD if highlighted else hud.SHELL
+    _plate(draw, (inset, inset, width - inset, height - inset), max(2, min(16, height // 4)),
+           (*background[:3], round(opacity * 255)), hud.MINT if highlighted else hud.EDGE,
+           4 if highlighted else 2)
     y = (height - len(lines) * line_height(size)) / 2
     for line in lines:
         x = pad if len(lines) > 1 else (width - text_width(line, size, True)) / 2
@@ -1250,42 +1290,98 @@ def _spatial_text_card(width, height, text, opacity, font_scale, *, highlighted=
 
 def render_spatial_bilingual_tooltip(original_text, translated_text, ui_lang='zh-CN') -> Image.Image:
     t = translator(ui_lang)
-    pad, max_width = 22, 720
+    pad, width = 28, 960
     sections = []
-    width = 0
-    height = 2 * pad + 25
+    height = 2 * pad + 12
+    truncated = False
     for key, text, size, bold, accent in (
-        ('spatial.original', original_text, 24, False, hud.SKY),
-        ('spatial.translated', translated_text, 26, True, hud.MINT),
+        ('spatial.translated', translated_text, 36, True, hud.MINT),
+        ('spatial.original', original_text, 30, False, hud.SKY),
     ):
-        label = t(key)
-        badge_width = round(text_width(label, 18, True)) + 24
-        lines = wrap(text or '—', size, max_width - 2 * pad, bold, max_lines=5)
-        width = max(width, badge_width, *(int(np.ceil(text_width(line, size, bold))) for line in lines))
-        height += 40 + len(lines) * line_height(size)
-        sections.append((label, badge_width, lines, size, bold, accent))
-    image = Image.new('RGBA', (width + 2 * pad, height))
+        lines = wrap(text or '—', size, width - 2 * pad, bold)
+        if len(lines) > 3:
+            truncated = True
+            lines = lines[:3]
+            last = lines[-1]
+            while last and text_width(last + '…', size, bold) > width - 2 * pad:
+                last = last[:-1]
+            lines[-1] = last + '…'
+        height += 30 + len(lines) * line_height(size)
+        sections.append((t(key), lines, size, bold, accent))
+    image = Image.new('RGBA', (width, height + 36 * truncated))
     draw = ImageDraw.Draw(image)
     _plate(draw, (0, 0, *image.size), 20, (*hud.SHELL[:3], 245), hud.MINT, 1.5)
     y = pad
-    for label, badge_width, lines, size, bold, accent in sections:
-        if bold:
-            draw.line((pad, y + 12, image.width - pad, y + 12), fill=hud.EDGE)
-            y += 25
-        badge = (pad, y, pad + badge_width, y + 30)
-        _plate(draw, badge, 15, accent)
-        _center_text(draw, badge, label, 18, hud.SHELL, True)
-        y += 40
+    for label, lines, size, bold, accent in sections:
+        if not bold:
+            draw.line((pad, y + 4, width - pad, y + 4), fill=hud.EDGE)
+            y += 12
+        draw_text(draw, (pad, y), label, 20, accent, True)
+        y += 30
         for line in lines:
             draw_text(draw, (pad, y), line, size, hud.WHITE, bold)
             y += line_height(size)
+    if truncated:
+        draw_text(draw, (pad, y + 8), t('spatial.readerOpenHint'), 22, hud.MINT)
+    return image
+
+
+@dataclass(frozen=True)
+class ReaderLine:
+    block: int
+    y: int
+    text: str
+    size: int
+    bold: bool
+    heading: bool
+
+
+def layout_spatial_reader(blocks, boxed_count=None, show_original=False, ui_lang='zh-CN'):
+    t = translator(ui_lang)
+    pages = [[]]
+    top, bottom = 108, 710
+    y = top
+    for index in spatial_reading.reading_order(blocks, boxed_count):
+        _, source, translation = blocks[index]
+        sections = [('spatial.translated', translation, 38, True)]
+        if show_original:
+            sections.append(('spatial.original', source, 30, False))
+        for key, text, size, bold in sections:
+            step = line_height(size)
+            if y + 34 + step > bottom:
+                pages.append([])
+                y = top
+            pages[-1].append(ReaderLine(index, y, f'{index + 1} · {t(key)}', 22, True, True))
+            y += 34
+            for line in wrap(text or '—', size, 1280 - 2 * 56, bold):
+                if y + step > bottom:
+                    pages.append([])
+                    y = top
+                pages[-1].append(ReaderLine(index, y, line, size, bold, False))
+                y += step
+            y += 12
+        y += 12
+    return tuple(tuple(page) for page in pages)
+
+
+def render_spatial_reader_page(pages, page=0, ui_lang='zh-CN'):
+    t = translator(ui_lang)
+    image = Image.new('RGBA', (1280, 800))
+    draw = ImageDraw.Draw(image)
+    _plate(draw, (0, 0, 1279, 799), 24, hud.SHELL, hud.MINT, 2)
+    draw_text(draw, (56, 24), t('spatial.readerTitle'), 40, hud.WHITE, True)
+    draw.line((56, 88, 1224, 88), fill=hud.EDGE, width=2)
+    for line in pages[page]:
+        draw_text(draw, (56, line.y), line.text, line.size, hud.MINT if line.heading else hud.WHITE, line.bold)
+    draw.line((56, 728, 1224, 728), fill=hud.EDGE, width=2)
+    draw_text(draw, (56, 744), t('spatial.readerControls'), 22, hud.SKY)
+    label = t('spatial.readerPage', page=page + 1, total=len(pages))
+    draw_text(draw, (1224 - text_width(label, 24, True), 742), label, 24, hud.WHITE, True)
     return image
 
 
 def _composite_quad(image, points, text, opacity, font_scale, *, highlighted=False):
-    top, right, bottom, left = np.linalg.norm(points - np.roll(points, -1, axis=0), axis=1)
-    cw = min(1920, round(max(top, bottom)))
-    ch = min(1920, round(max(right, left)))
+    _, cw, ch = spatial_quad_metrics(points)
     if cw < 8 or ch < 8:
         return
     start = np.maximum(0, np.floor(points.min(axis=0)).astype(int))
@@ -1337,9 +1433,9 @@ def _spatial_callout(image, points, text):
         draw_text(draw, (x + pad, y + pad + i * line_step), line, size, hud.WHITE, bold=True)
 
 
-def render_spatial_result(width, height, blocks, opacity, font_scale, *, hover_index=None, callout_text=None):
-    resolution = 1920 / max(width, height)
-    size = (max(64, round(width * resolution)), max(64, round(height * resolution)))
+def render_spatial_result(width, height, blocks, opacity, font_scale, *, hover_index=None, callout_text=None,
+                          badges=()):
+    size = spatial_texture_size(width, height)
     image = Image.new('RGBA', size)
     hovered = None
     for index, (quad, text) in enumerate(blocks):
@@ -1354,4 +1450,25 @@ def render_spatial_result(width, height, blocks, opacity, font_scale, *, hover_i
         _composite_quad(image, points, text, opacity, font_scale, highlighted=True)
         if callout_text:
             _spatial_callout(image, points, callout_text)
+    draw = ImageDraw.Draw(image)
+    for badge in badges:
+        selected = hover_index in badge.members
+        member = hover_index if selected else badge.members[0]
+        quad = np.asarray(blocks[member][0]) * size
+        if selected:
+            draw.line([tuple(p) for p in quad[[0, 1, 2, 3, 0]]], fill=hud.MINT, width=3)
+        center = quad.mean(axis=0)
+        if np.any(abs(center - (badge.x, badge.y)) > (badge.rx, badge.ry)):
+            draw.line([tuple(center), (badge.x, badge.y)], fill=hud.MINT if selected else hud.EDGE, width=2)
+    for badge in badges:
+        x, y, rx, ry = badge.x, badge.y, badge.rx, badge.ry
+        selected = hover_index in badge.members
+        draw.ellipse((x-rx, y-ry, x+rx, y+ry), fill=hud.SHELL, outline=hud.MINT, width=3 if selected else 2)
+        if len(badge.members) > 1:
+            label = str(len(badge.members))
+            font = max(8, min(40, ry, int(2.3 * rx / len(label))))
+            _center_text(draw, (x-rx, y-ry, x+rx, y+ry), label, font, hud.WHITE, True)
+        else:
+            dot = max(1, min(rx, ry) // 4)
+            draw.ellipse((x-dot, y-dot, x+dot, y+dot), fill=hud.WHITE)
     return image

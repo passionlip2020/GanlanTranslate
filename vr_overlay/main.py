@@ -21,6 +21,8 @@ import subprocess
 import sys
 import time
 
+os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")
+
 FROZEN = getattr(sys, 'frozen', False)
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -39,7 +41,7 @@ import openvr  # noqa: E402
 from vr_overlay import d3d_texture, render  # noqa: E402
 from vr_overlay.keyboard_overlay import KeyboardOverlay  # noqa: E402
 from vr_overlay.link import AlreadyRunning, MainLink, spatial_ocr_provider  # noqa: E402
-from vr_overlay.settings import Settings  # noqa: E402
+from vr_overlay.settings import OVERLAY_RESET_VERSION, Settings  # noqa: E402
 from vr_overlay.spatial_capture import SpatialCapture  # noqa: E402
 from vr_overlay.spatial_input import MANIFEST as ACTION_MANIFEST, InputFrame, SteamVRInput, tracked_frame  # noqa: E402
 from vr_overlay.spatial_overlay import SpatialOverlayController, arbitrate_world  # noqa: E402
@@ -437,6 +439,8 @@ class OverlayApp:
             self.unified.pages[action[1]] = action[2]
         elif kind == 'confirm_mode':
             link.self_confirm_mode(action[1])
+        elif kind == 'reverse_mode':
+            link.reverse_translation_mode(action[1])
         elif kind == 'dictation_toggle':
             link.self_dictation('toggle')
         elif kind == 'pending':
@@ -459,8 +463,9 @@ class OverlayApp:
         elif kind == 'spatial_ocr_provider':
             link.set_spatial_ocr_provider(action[1])
 
-    def _set_overlay_visibility(self, visible, **settings):
-        self.settings.set_many(dict(settings, overlay_visible=visible))
+    def _set_overlay_visibility(self, visible, version, **settings):
+        if not self.settings.set_many(dict(settings, overlay_visible=visible), expected_reset_version=version):
+            return
         self.unified.settings_open = False
         self.unified.settings_menu = None
         self.unified.set_collapsed(False)
@@ -469,19 +474,37 @@ class OverlayApp:
 
     def apply_link_commands(self) -> None:
         """主程序推来的命令（语音控制插件「左手显示字幕」之类），与悬浮窗共用可见性设置。"""
+        wrist_commands = getattr(self, '_wrist_commands', [])
+        requested = getattr(self, '_requested_reset_version', 0)
         for command in self.link.pop_commands():
-            if command.get('kind') != 'wrist':
-                continue
+            if command.get('kind') == 'reset_overlay_position':
+                requested = command[OVERLAY_RESET_VERSION]
+                wrist_commands = []
+            elif command.get('kind') == 'wrist':
+                wrist_commands.append(command)
+        self._requested_reset_version = requested
+        if requested > self.settings.overlay_reset_version:
+            self.settings.load()
+        if self._pending_reset_version():
+            self._wrist_commands = wrist_commands[-8:]
+            return
+        self._wrist_commands = []
+        for command in wrist_commands:
             content = command.get('content')
             side = command.get('side')
             if side not in ('left', 'right', 'both') or content not in ('others', 'self', 'off'):
                 continue
+            version = command.get(OVERLAY_RESET_VERSION, 0)
             mount = self.settings.get('mount')
             if content == 'off':
                 if side == 'both' or mount == f'{side}_wrist':
-                    self._set_overlay_visibility(False)
+                    self._set_overlay_visibility(False, version)
             else:
-                self._set_overlay_visibility(True, mount=mount if side == 'both' else f'{side}_wrist')
+                self._set_overlay_visibility(True, version, mount=mount if side == 'both' else f'{side}_wrist')
+
+    def _pending_reset_version(self):
+        version = max(self.settings.overlay_reset_version, getattr(self, '_requested_reset_version', 0))
+        return version if version > self.settings.applied_reset_version else 0
 
     def _world_frame(self, dashboard, now):
         try:
@@ -503,8 +526,14 @@ class OverlayApp:
         keyboard_open = keyboard is not None and keyboard.open
         capturing = self.spatial is not None and self.spatial.hiding_for_capture
         visible = self.link.vr_mode
+        pending_reset = self._pending_reset_version()
+        resetting = (pending_reset != 0 and pending_reset == self.settings.overlay_reset_version
+                     and visible and not dashboard and not capturing
+                     and sample.head is not None and np.isfinite(sample.head).all())
+        if resetting:
+            self.unified.reset_position()
         self.unified.prepare(
-            sample, payload, visible=visible, ui_lang=language,
+            sample, payload, visible=visible and (not pending_reset or resetting), ui_lang=language,
             version=(version, bool(snapshot), toast),
             scroll=0, dashboard=dashboard, capturing=capturing, keyboard_open=keyboard_open,
             link_state=link_state,
@@ -524,7 +553,9 @@ class OverlayApp:
             capturing = self.spatial.hiding_for_capture
         else:
             arbitrate_world(sample, now, self.unified, keyboard)
-        self.unified.frame(capturing=capturing)
+        shown = self.unified.frame(capturing=capturing)
+        if resetting and shown and self.settings.mark_reset_applied(pending_reset):
+            self.link.acknowledge_reset(pending_reset)
         if keyboard is not None:
             if keyboard.open and (not keyboard_open or (was_capturing and not capturing)):
                 keyboard.prepare(sample, payload, capturing=capturing, **keyboard_args)
@@ -606,6 +637,7 @@ def main(argv=None) -> int:
         register_with_steamvr()
         app = OverlayApp(link, Settings())
         try:
+            link.set_ready(app.settings.applied_reset_version)
             app.run()
         finally:
             app.close()

@@ -22,6 +22,8 @@ logger = logging.getLogger(__name__)
 LOCAL_VAD_SAMPLE_RATE = 16000
 LOCAL_VAD_CHUNK_SAMPLES = 512
 LOCAL_VAD_CHUNK_DURATION = LOCAL_VAD_CHUNK_SAMPLES / LOCAL_VAD_SAMPLE_RATE
+_MAX_WAITING_FINALS = 8
+_MAX_WAITING_FINAL_SECONDS = 60
 
 
 class LocalSpeechRecognizer(SpeechRecognizer):
@@ -44,7 +46,7 @@ class LocalSpeechRecognizer(SpeechRecognizer):
         self._asr_executor: ThreadPoolExecutor | None = None
         self._active_transcribe_future: Future | None = None
         self._waiting_partial_audio: np.ndarray | None = None
-        self._waiting_final_audio: deque[np.ndarray] = deque()
+        self._waiting_final_audio: deque[np.ndarray] = deque(maxlen=_MAX_WAITING_FINALS)
         self._running = False
         self._paused = False
         self._lock = threading.RLock()
@@ -210,7 +212,8 @@ class LocalSpeechRecognizer(SpeechRecognizer):
     def _enqueue_transcribe(self, audio: np.ndarray, *, is_final: bool) -> None:
         if audio.size == 0:
             return
-        copy = audio.copy()
+        max_samples = LOCAL_VAD_SAMPLE_RATE * _MAX_WAITING_FINAL_SECONDS
+        copy = audio[-max_samples:].copy() if is_final else audio.copy()
         with self._lock:
             if self._asr_executor is None:
                 self._asr_executor = ThreadPoolExecutor(
@@ -219,6 +222,10 @@ class LocalSpeechRecognizer(SpeechRecognizer):
                 )
             if is_final:
                 self._waiting_partial_audio = None
+                while self._waiting_final_audio and (
+                    sum(segment.size for segment in self._waiting_final_audio) + copy.size > max_samples
+                ):
+                    self._waiting_final_audio.popleft()
                 self._waiting_final_audio.append(copy)
             else:
                 self._waiting_partial_audio = copy

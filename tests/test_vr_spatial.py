@@ -1201,6 +1201,7 @@ def test_close_releases_spatial_overlays_and_capture_device(tmp_path):
     x, y, _ = vr.result.plane.local_to_world(vr.result.blocks[0][0].mean(axis=0))
     vr._pin_result()
     h.step(1.0, left=(x, y, -0.4))
+    h.step(1.17, left=(x, y, -0.4))
     handles = {surface.handle for surface in vr.surfaces if surface.handle is not None}
     assert {vr.cursor_surface.handle, vr.pinned_surfaces[0].handle, vr.tooltip_surface.handle} <= handles
     vr.close()
@@ -1246,7 +1247,10 @@ def test_ray_hover_prefers_smaller_quad_and_only_redraws_when_block_changes(harn
 
     h.step(1.0, left=aim(center))
     assert vr._hover_block == 2
-    assert renderer.call_args.kwargs == {"hover_index": 2, "callout_text": None}
+    assert renderer.call_args.kwargs["hover_index"] == 2
+    h.step(1.159, left=aim(center))
+    assert not vr.tooltip_surface.visible
+    h.step(1.16, left=aim(center))
     tooltip.assert_called_once_with("Small source", "Small translation", vr.language)
     surface = vr.tooltip_surface
     assert surface.visible and surface.handle != vr.result_surface.handle
@@ -1255,30 +1259,35 @@ def test_ray_hover_prefers_smaller_quad_and_only_redraws_when_block_changes(harn
     h.overlay.setOverlayFlag.assert_any_call(surface.handle, openvr.VROverlayFlags_MakeOverlaysInteractiveIfVisible, False)
     assert any(call.args[:2] == (surface.handle, openvr.TrackingUniverseStanding)
                for call in h.overlay.setOverlayTransformAbsolute.call_args_list)
-    top = result.plane.local_to_world((center[0], center[1] - y))
-    delta = result.plane.transform[:3, :3].T @ (surface._transform[:3, 3] - top)
-    assert delta == pytest.approx((0, surface._size[1] / 2 + 0.012, 0.006))
-    h.step(1.1, left=aim(center + (0.1 * x, 0.1 * y)))
+    assert surface._transform[:3, 3] == pytest.approx((0, -.15, -.80))
+    assert surface._size[0] == pytest.approx(.40)
+    h.step(1.18, left=aim(center + (0.1 * x, 0.1 * y)))
     assert renderer.call_count == 1
     assert tooltip.call_count == 1
     h.step(1.2, left=aim(center + (0.8 * x, 0.8 * y)))
+    assert vr._hover_block == 2 and tooltip.call_count == 1
+    h.step(1.301, left=aim(center + (0.8 * x, 0.8 * y)))
     assert vr._hover_block == 0
-    assert renderer.call_args.kwargs == {"hover_index": 0, "callout_text": None}
-    h.step(1.3, left=FAR)
+    assert renderer.call_args.kwargs["hover_index"] == 0
+    h.step(1.44, left=FAR)
+    assert surface.visible
+    h.step(1.61, left=FAR)
     assert vr._hover_block is None
+    assert 0 < vr._tooltip_alpha < 1
+    h.step(1.69, left=FAR)
     assert not surface.visible
-    assert renderer.call_args.kwargs == {"hover_index": None, "callout_text": None}
+    assert renderer.call_args.kwargs["hover_index"] is None
 
     result.detached = True
-    h.step(1.4, left=aim(center), trigger=True)
-    h.step(1.5, left=aim(center))
+    h.step(1.7, left=aim(center), trigger=True)
+    h.step(1.87, left=aim(center))
     assert result.original and vr.result_surface.visible
-    assert renderer.call_args.kwargs == {"hover_index": 2, "callout_text": None}
+    assert renderer.call_args.kwargs["hover_index"] == 2
     assert surface.visible and tooltip.call_count == 3
-    h.step(1.6, left=aim(center), grip=True)
+    h.step(1.9, left=aim(center), grip=True)
     assert vr._drag is not None and vr._hover_block is None
     assert not surface.visible
-    assert renderer.call_args.kwargs == {"hover_index": None, "callout_text": None}
+    assert renderer.call_args.kwargs["hover_index"] is None
 
 
 def test_ray_grip_drag_snaps_other_wrist_follows_then_returns_to_world(harness):
@@ -1315,17 +1324,140 @@ def _spatial_card(capture_id, z, *, detached=False, wrist=None):
                                          wrist_local=pose(z=z) if wrist else None)
 
 
+def open_reader(h, *, aim=(.20, 0, -.4)):
+    # Aim outside the card's OCR quad, inside its panel.
+    vr = h.controller
+    h.step(0, left=aim)
+    h.step(.1, left=aim, trigger=True)
+    limit = max(.65, h.settings.get('spatial_trigger_tap'))
+    h.step(.099 + limit, left=aim, trigger=True)
+    assert vr._reader is None
+    h.step(.1 + limit, left=aim, trigger=True)
+    assert vr._reader.result is vr.result and vr._result_presses['left'].consumed
+    h.step(.15 + limit, left=aim)
+    assert not vr.result.original and not vr._last_taps and not vr._result_presses
+    return .2 + limit
+
+
+def test_hover_card_avoids_target_follows_independently_and_fades_up_close(harness):
+    h, vr = harness, harness.controller
+    result = vr.result = _spatial_card(21, -1.60)
+    result.transform[1, 3] = -.30
+    aim = dict(left=(0, -.30, -.35))
+    h.step(0, **aim)
+    h.step(.161, **aim)
+    surface = vr.tooltip_surface
+    assert surface.visible and abs(surface._transform[0, 3]) == pytest.approx(.22)
+    assert vr._smoothed_head is None
+    previous = surface._transform.copy()
+    h.step(.241, head=pose(x=.01), **aim)
+    assert surface._transform[0, 3] - previous[0, 3] == pytest.approx(.01 * (1-math.exp(-1)))
+    result.transform[:3, 3] = (0, 0, -.54)
+    for now in (.3, .35):
+        h.step(now, left=(0, 0, -.35))
+    assert surface.visible and vr._tooltip_alpha == pytest.approx(.5)
+    h.step(.401, left=(0, 0, -.35))
+    assert not surface.visible and vr._hover_block == 0
+
+
+def test_reader_switch_to_another_pinned_result_and_double_click_cleanup(harness):
+    h, vr = harness, harness.controller
+    other = vr.result = _spatial_card(20, -1.55, detached=True)
+    other.transform[0, 3] = .65
+    vr._pin_result()
+    original = vr.result = _spatial_card(21, -1.6)
+    at = open_reader(h)
+    other_aim = dict(left=(.65, 0, -.45))
+    h.step(at, trigger=True, **other_aim)
+    h.step(at + .81, trigger=True, **other_aim)
+    assert vr._reader.result is other
+    h.step(at + .82, **other_aim)
+    assert not other.original and vr.result is original
+    for offset, trigger in ((1, True), (1.1, False), (1.2, True), (1.3, False)):
+        h.step(at + offset, trigger=trigger, **other_aim)
+    assert not vr.pinned_results and vr._reader is None and not vr.tooltip_surface.visible
+
+
+def test_reader_hold_stick_recenter_cooldown_and_release_lock(harness):
+    h, vr = harness, harness.controller
+    result = vr.result = _spatial_card(7, -1.6)
+    q = result.blocks[0][0]
+    result.blocks = tuple((q, f'source {i}', f'text {i}') for i in range(32))
+    at = open_reader(h)
+    h.inputs.pulse.assert_called_once_with('left', light=True)
+    assert vr.tooltip_surface._size == (.56, .35, (1280, 800))
+    np.testing.assert_allclose(vr.tooltip_surface._transform[:3, 3], (0, -.08, -.80))
+    reader = vr._reader
+    def stick(t, x, y, aim=(0, 0, -.4)):
+        h.step(at + t, left=aim, stick=(x, y))
+    stick(0, 0, -1)
+    assert reader.page == 1
+    stick(.31, 0, -1)
+    assert reader.page == 1
+    stick(.32, 0, 0)
+    stick(.33, .67, -.60)
+    assert reader.page == 1 and not reader.original
+    anchor = reader.pages[1][0].block
+    stick(.34, 1, 0)
+    assert reader.original and any(l.block == anchor for l in reader.pages[reader.page])
+    stick(.35, 0, 0)
+    stick(.36, -1, 0)
+    assert reader.original
+    stick(.7, 0, 0, FAR)
+    stick(.71, -1, 0)
+    assert reader.original
+    stick(.72, .25, 0)
+    stick(.73, -.65, 0)
+    assert not reader.original
+    h.step(at + 1., left=(0, 0, -.4), trigger=True)
+    h.step(at + 2., left=(0, 0, -.4), trigger=True)
+    assert vr._reader is None and vr._result_presses['left'].consumed
+    h.step(at + 2.1, left=(0, 0, -.4))
+    assert vr.result is result and not result.original and not vr._last_taps
+
+
+@pytest.mark.parametrize('event', ['dashboard', 'lost_head', 'capture', 'disabled', 'remove', 'evict'])
+def test_reader_cleanup_hides_shared_surface_and_clears_state(harness, event):
+    h, vr = harness, harness.controller
+    result = vr.result = _spatial_card(8, -1.6, detached=True)
+    at = open_reader(h)
+    surface = vr.tooltip_surface
+    assert surface in vr.surfaces and surface.visible
+    if event == 'capture':
+        vr._begin_capture(result.plane, at)
+        for n in (1, 2):
+            h.capture.frame_index.return_value += 1
+            h.step(at + n / 100)
+            assert not surface.visible
+        h.capture.capture.assert_not_called()
+        h.capture.frame_index.return_value += 1
+        h.step(at + .03)
+        h.capture.capture.assert_called_once()
+    elif event == 'disabled':
+        vr.set_enabled(False, at)
+    elif event == 'remove':
+        vr._remove_result(result)
+    elif event == 'evict':
+        vr._pin_result()
+        for i in range(3):
+            vr.result = _spatial_card(10+i, -2., detached=True)
+            vr._pin_result()
+    else:
+        vr.step(sample() if event == 'dashboard' else InputFrame(), at, dashboard=event == 'dashboard')
+    assert vr._reader is None and not surface.visible and not vr._result_presses
+
+
 def test_hover_margin_keeps_slender_blocks_targetable_and_prefers_exact_matches(harness):
     h, vr = harness, harness.controller
     result = vr.result = _spatial_card(10, -1.0)
     narrow = np.array(((0.2, 0.49), (0.8, 0.49), (0.8, 0.50), (0.2, 0.50)))
     other = np.array(((0.2, 0.51), (0.8, 0.51), (0.8, 0.70), (0.2, 0.70)))
     result.blocks = ((narrow, 'line', 'translated line'), (other, 'other', 'translated other'))
-    for now, v, expected in ((0.1, 0.495, 0), (0.2, 0.48, 0), (0.3, 0.512, 1), (0.4, 0.46, None)):
+    for now, v, expected in ((.1, .495, 0), (.2, .48, 0), (.3, .512, 0), (.401, .512, 1),
+                             (.50, .40, 1), (.65, .40, None)):
         x, y, _ = result.plane.local_to_world((0.5, v))
         h.step(now, left=(x, y, -0.45))
         assert vr._hover_block == expected
-        assert vr.tooltip_surface.visible == (expected is not None)
 
 
 def test_wrist_panel_rejects_back_ray_for_cursor_grip_and_tap(harness):
@@ -1344,12 +1476,13 @@ def test_wrist_panel_rejects_back_ray_for_cursor_grip_and_tap(harness):
 
 def test_pinned_slots_and_cursor_survive_new_capture_and_visibility_changes(harness, monkeypatch):
     h, vr = harness, harness.controller
-    world = _spatial_card(10, -1.0, detached=True)
-    wrist = _spatial_card(11, -0.8, wrist='right')
+    world = _spatial_card(10, -1.5, detached=True)
+    wrist = _spatial_card(11, -1.3, wrist='right')
     vr.result = world
     vr._pin_result()
     vr.result = wrist  # Capture also preserves a result fixed before a Grip release was observed.
     aimed = dict(left=(0, 0, -0.45), right=(0, 0, 0))
+    h.step(-.07, **aimed)
     h.step(0.1, **aimed)
     assert vr.cursor_surface.visible and vr.result_surface.visible and vr.tooltip_surface.visible
     renderer = Mock(wraps=render.render_spatial_result)
@@ -1392,7 +1525,7 @@ def test_pinned_slots_and_cursor_survive_new_capture_and_visibility_changes(harn
     for surface in managed:
         h.overlay.setOverlayInputMethod.assert_any_call(surface.handle, openvr.VROverlayInputMethod_None)
         h.overlay.setOverlayFlag.assert_any_call(surface.handle, openvr.VROverlayFlags_MakeOverlaysInteractiveIfVisible, False)
-        h.overlay.setOverlaySortOrder.assert_any_call(surface.handle, 23 if surface is vr.cursor_surface else 19)
+        h.overlay.setOverlaySortOrder.assert_any_call(surface.handle, 25 if surface is vr.cursor_surface else 19)
 
 
 def test_pinned_pool_evicts_oldest_and_double_tap_closes_only_nearest(harness):
@@ -1500,6 +1633,7 @@ def test_cloud_capture_scales_back_and_places_fallback_cards(harness, monkeypatc
     boxes = depth.call_args.args[2]
     assert len(boxes) == 1 and np.allclose(boxes[0].quad, expected_pixels)
     real, first, second = vr.result.blocks
+    assert vr.result.boxed_count == 1
     assert np.allclose(real[0], expected_uv)
     assert [first[2], second[2]] == ["first", "second"] and first[0][2][1] < second[0][0][1]
     assert second[0].min() >= 0 and second[0].max() <= 1
@@ -2276,6 +2410,74 @@ def test_unified_rgba_paging_hitboxes_and_no_raw_content_upload_on_pointer_motio
     world.close()
 
 
+@pytest.mark.parametrize('lang', ['zh-CN', 'en', 'ja', 'ko'])
+def test_unified_reverse_switch_fits_and_renders_in_all_languages(lang):
+    payload = dict(unified_payload(pending=''), reverse_translation_enabled=True)
+    payload['self']['reverse_translated'] = 'Back-translated speech'
+    view = render.unified_view(payload, lang, 1, 0, 0)
+    reverse = view['button_boxes']['reverse']
+    mode = view['button_boxes']['mode']
+    assert reverse[2] < mode[0]
+    assert mode[2] - mode[0] < 380
+    assert ('reverse_mode', False) == view['buttons']['reverse'][1]
+    assert view['buttons']['reverse'][2] is True
+    for key in ('reverse', 'mode'):
+        label, _, active = view['buttons'][key]
+        left, _, right, _ = view['button_boxes'][key]
+        assert render._fitted(label, 23, right - left - 106, active)[0] == label
+        assert render.render_unified(view).getpixel((right - 48, 838))[3] > 0
+    assert any(text == 'Back-translated speech' for _, row in view['own'] for text, _, _ in row)
+    payload['reverse_translation_enabled'] = False
+    busy = render.unified_view(payload, lang, 1, 0, 0, link_state={'busy': {'reverse-translation-mode'}})
+    assert busy['buttons']['reverse'][1:] == (None, False)
+    assert busy['buttons']['reverse'][0].endswith('…')
+    assert not any(text == 'Back-translated speech' for _, row in busy['own'] for text, _, _ in row)
+
+
+def test_unified_reverse_switch_ray_posts_once_with_passive_overlay(monkeypatch):
+    from vr_overlay.main import OverlayApp
+
+    settings = Settings(None)
+    settings.set('mount', 'space')
+    overlay = Mock(createOverlay=Mock(side_effect=lambda key, _: key))
+    world, dispatch, _ = make_unified(settings, overlay)
+    app = OverlayApp.__new__(OverlayApp)
+    link = MainLink(udp_port=0)
+    app.settings, app.link, app.unified = settings, link, world
+    dispatch.side_effect = app.on_action
+    payload = dict(unified_payload(), reverse_translation_enabled=False)
+    link._receive_payload(payload)
+
+    def request(path, body, **_):
+        link._stop.set()
+        return True, {'success': True, 'enabled': body['enabled']}
+
+    request = Mock(side_effect=request)
+    monkeypatch.setattr(link, 'request', request)
+    try:
+        prepare_unified(world, sample(), payload)
+        world.frame()
+        for trigger in (False, True, False):
+            frame = panel_ray(world, 'reverse', trigger=trigger)
+            hits = world.hits(frame, (), {})
+            assert hits['right'][2:4] == ('reverse', ('reverse_mode', True))
+            world.interact(frame, hits)
+            world.frame()
+        dispatch.assert_called_once_with(('reverse_mode', True))
+        app.on_action(('reverse_mode', True))
+        assert link._self_actions.qsize() == 1
+        link._self_action_loop()
+        request.assert_called_once_with('/api/reverse-translation/mode', {'enabled': True}, timeout=4.0)
+        assert link.payload['reverse_translation_enabled'] is True
+        assert 'reverse-translation-mode' not in link.busy
+        for handle in ('test.unified', 'test.cursor'):
+            overlay.setOverlayInputMethod.assert_any_call(handle, openvr.VROverlayInputMethod_None)
+            overlay.setOverlayFlag.assert_any_call(handle, openvr.VROverlayFlags_MakeOverlaysInteractiveIfVisible, False)
+    finally:
+        world.close()
+        link.stop()
+
+
 def test_unified_history_keeps_recent_self_translations_and_pages_taller_cards():
     from vr_overlay.main import OverlayApp, SELF_HISTORY_MAX
 
@@ -2502,6 +2704,104 @@ def test_overlay_frame_polls_once_and_shares_frame_with_both_controllers():
     assert app.unified.prepare.call_args.kwargs['visible'] is False
     assert app.spatial.step.call_args.kwargs['screenshot_enabled'] is False
     assert app.spatial.step.call_args.kwargs['dashboard'] is True
+
+
+def test_desktop_reset_waits_for_a_visible_hmd_frame_and_successful_openvr_submission(tmp_path):
+    from vr_overlay.main import OverlayApp
+
+    path = tmp_path / 'settings.json'
+    app = OverlayApp.__new__(OverlayApp)
+    app.settings = Settings(path)
+    app.settings.set_many({'mount': 'space', 'space_x': 0.4, 'space_width': 0.8})
+    app.inputs = Mock()
+    app.spatial = Mock(hiding_for_capture=False)
+    app.link = Mock(vr_mode=True, vr_overlay_enabled=True, busy=set())
+    app.link.snapshot.return_value = unified_payload()
+    app.link.current_toast.return_value = ''
+    app.link.pop_commands.return_value = []
+    app.self_history, app.others_history = [], []
+    overlay = Mock(createOverlay=Mock(side_effect=lambda key, _: key))
+    app.unified, dispatch, upload = make_unified(app.settings, overlay)
+    world = app.unified
+    first = InputFrame(pose(x=-2.0, y=1.4))
+    app.inputs.poll.return_value = first
+    app._world_frame(False, 0)
+    assert world.content.visible
+    old_anchor = world.space_base.copy()
+    world.set_collapsed(True)
+    world.settings_menu = ('ui_lang',)
+    world.settings_open = True
+    world._drag = ('right', np.eye(4))
+    world._standing_from_raw = pose(x=8.0)
+    world._head_at_anchor = np.array([1, 2, 3, 1])
+    world._head_y_offset = 0.9
+    overlay.reset_mock()
+
+    version = Settings(path).reset_overlay_position()
+    app.link.pop_commands.side_effect = [[{'kind': 'reset_overlay_position', 'overlay_reset_version': version}]]
+    app.apply_link_commands()
+    head = pose(x=1.0, y=1.8, z=0.5, yaw=np.pi / 3)
+    valid = InputFrame(head, standing_from_raw=pose(x=-7.0))
+    for enabled, frame, dashboard, capturing in (
+        (False, valid, False, False),
+        (True, InputFrame(), False, False),
+        (True, valid, True, False),
+        (True, valid, False, True),
+    ):
+        app.link.vr_mode = app.link.vr_overlay_enabled = enabled
+        app.inputs.poll.return_value = frame
+        app.spatial.hiding_for_capture = capturing
+        app._world_frame(dashboard, 1)
+        np.testing.assert_array_equal(world.space_base, old_anchor)
+        assert app._pending_reset_version() == version and not world.content.visible
+    overlay.setOverlayTransformAbsolute.assert_not_called()
+    overlay.showOverlay.assert_not_called()
+    app.link.acknowledge_reset.assert_not_called()
+
+    # Capture avoidance can also start after the frame was prepared.
+    app.spatial.hiding_for_capture = False
+    app.spatial.step.side_effect = lambda *_, **__: setattr(app.spatial, 'hiding_for_capture', True)
+    app._world_frame(False, 2)
+    app.link.acknowledge_reset.assert_not_called()
+    overlay.setOverlayTransformAbsolute.assert_not_called()
+
+    app.spatial.hiding_for_capture = False
+    app.spatial.step.side_effect = None
+    upload.return_value = False
+    app._world_frame(False, 3)
+    overlay.setOverlayTransformAbsolute.assert_not_called()
+    app.link.acknowledge_reset.assert_not_called()
+
+    upload.return_value = True
+    overlay.showOverlay.side_effect = RuntimeError('OpenVR show failed')
+    with pytest.raises(RuntimeError, match='OpenVR show failed'):
+        app._world_frame(False, 4)
+    assert Settings(path).applied_reset_version == 0
+    app.link.acknowledge_reset.assert_not_called()
+
+    overlay.setOverlayTransformAbsolute.reset_mock()
+    overlay.showOverlay.reset_mock(side_effect=True)
+    app._world_frame(False, 5)
+    expected = head @ pose(y=-0.20, z=-1.05)
+    np.testing.assert_allclose(world.plane.transform, expected)
+    np.testing.assert_array_equal(world._space_local, np.eye(4))
+    np.testing.assert_array_equal(world._standing_from_raw, valid.standing_from_raw)
+    assert world._head_at_anchor is None and world._head_y_offset == 0.0
+    assert world.settings_menu is None and not world.settings_open and world.held_side is None
+    assert not world.collapsed and world.content.visible and world.plane.width == 0.56
+    overlay.setOverlayWidthInMeters.assert_called_with(world.content.handle, 0.56)
+    handle, tracking, submitted = overlay.setOverlayTransformAbsolute.call_args.args
+    assert handle == world.content.handle and tracking == openvr.TrackingUniverseStanding
+    np.testing.assert_allclose(np.array(submitted.m), expected[:3], atol=1e-7)
+    overlay.showOverlay.assert_called_once_with(handle)
+    app.link.acknowledge_reset.assert_called_once_with(version)
+    assert Settings(path).applied_reset_version == version and not app._pending_reset_version()
+    dispatch.assert_not_called()
+    app.inputs.pulse.assert_not_called()
+    assert {event[0] for event in overlay.mock_calls} <= {
+        'hideOverlay', 'setOverlayWidthInMeters', 'setOverlayTexelAspect', 'setOverlayTransformAbsolute',
+        'showOverlay', 'setOverlayAlpha',
+    }
 
 
 def test_confirmation_fast_queue_runs_while_start_and_screenshot_are_busy(monkeypatch):

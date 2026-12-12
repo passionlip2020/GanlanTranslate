@@ -2,6 +2,7 @@ import asyncio
 import urllib.parse
 import json
 import threading
+from concurrent.futures import ThreadPoolExecutor
 from typing import Optional
 
 from .base import BaseTranslationAPI
@@ -22,7 +23,7 @@ class GoogleDictionaryAPI(BaseTranslationAPI):
 
     API_KEY = "AIzaSyA6EEtrDCfBkHV8uU2lgGY-N383ZgAOo7Y"
     API_ENDPOINT = "https://dictionaryextension-pa.googleapis.com/v1/dictionaryExtensionData"
-    TIMEOUT = 2
+    TIMEOUT = 8
 
     @staticmethod
     def _coerce_language_code(target_language: str) -> str:
@@ -41,17 +42,21 @@ class GoogleDictionaryAPI(BaseTranslationAPI):
         }
         return aliases.get(key, str(target_language).strip())
 
-    def __init__(self, max_retries: int = 3, proxy_url: Optional[str] = None):
+    def __init__(
+        self,
+        max_retries: int = 3,
+        proxy_url: Optional[str] = None,
+        timeout: Optional[float] = None,
+    ):
         self._lock = threading.Lock()
         self.max_retries = max_retries
         self._explicit_proxy_url = proxy_url
         self.proxy_url = proxy_url if proxy_url is not None else refresh_system_proxy()
-        self._session_timeout = aiohttp.ClientTimeout(total=self.TIMEOUT)
+        self._session_timeout = aiohttp.ClientTimeout(
+            total=self.TIMEOUT if timeout is None else timeout,
+        )
         self._session: Optional[aiohttp.ClientSession] = None
         self._loop: Optional[asyncio.AbstractEventLoop] = None
-
-        if self.proxy_url:
-            self.proxy_url = self.proxy_url
 
     async def _get_session(self) -> aiohttp.ClientSession:
         if self._session is None or self._session.closed:
@@ -59,9 +64,7 @@ class GoogleDictionaryAPI(BaseTranslationAPI):
         return self._session
 
     async def _reset_session(self) -> aiohttp.ClientSession:
-        if self._session and not self._session.closed:
-            await self._session.close()
-        self._session = None
+        await self.close()
         return await self._get_session()
 
     async def close(self):
@@ -75,9 +78,7 @@ class GoogleDictionaryAPI(BaseTranslationAPI):
         current_proxy = refresh_system_proxy()
         if current_proxy != self.proxy_url:
             self.proxy_url = current_proxy
-            if self._session and not self._session.closed:
-                await self._session.close()
-            self._session = None
+            await self.close()
 
     async def _translate_async(
         self, text: str, source_language: str, target_language: str
@@ -136,39 +137,35 @@ class GoogleDictionaryAPI(BaseTranslationAPI):
             raise NotImplementedError(
                 "Google Dictionary API does not support native context."
             )
+        return self._run_sync(self._translate_sync, text, source_language, target_language)
+
+    @staticmethod
+    def _run_sync(operation, *args):
         try:
             asyncio.get_running_loop()
-            in_running_loop = True
         except RuntimeError:
-            in_running_loop = False
+            pass
+        else:
+            # A caller already running another loop cannot drive the private loop.
+            with ThreadPoolExecutor(max_workers=1) as executor:
+                return executor.submit(operation, *args).result()
+        return operation(*args)
 
-        if in_running_loop:
-            tmp_loop = asyncio.new_event_loop()
-            try:
-                result = tmp_loop.run_until_complete(
-                    self._translate_async(text, source_language, target_language)
-                )
-                try:
-                    tmp_loop.run_until_complete(self.close())
-                except Exception:
-                    pass
-                return result
-            finally:
-                try:
-                    tmp_loop.close()
-                except Exception:
-                    pass
-
+    def _translate_sync(self, text: str, source_language: str, target_language: str) -> str:
         with self._lock:
-            if self._loop is None or self._loop.is_closed():
+            if self._loop is None:
                 self._loop = asyncio.new_event_loop()
             return self._loop.run_until_complete(
                 self._translate_async(text, source_language, target_language)
             )
 
     def close_sync(self):
+        if self._loop is not None:
+            self._run_sync(self._close_sync)
+
+    def _close_sync(self):
         with self._lock:
-            if self._loop and not self._loop.is_closed():
+            if self._loop is not None:
                 try:
                     self._loop.run_until_complete(self.close())
                 finally:

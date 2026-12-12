@@ -16,6 +16,7 @@ import logging
 import math
 from ctypes import wintypes
 from io import BytesIO
+from pathlib import Path
 from typing import List, Optional
 from urllib.parse import urlsplit
 from flask import Flask, Request, render_template, jsonify, request
@@ -32,6 +33,7 @@ try:
 except Exception:
     pass
 import config
+from resource_path import get_persistent_data_path
 from spatial_translation import (
     MAX_IMAGE_BODY_BYTES, MAX_JPEG_BYTES, OCR_PROBE_TEXT, REQUEST_TIMEOUT,
     SpatialError, SpatialTranslationRuntime, spatial_ocr_provider, spatial_target_language,
@@ -160,11 +162,55 @@ service_status = {
     'recognition_active': False,
     'backend': config.PREFERRED_ASR_BACKEND
 }
-service_status_lock = threading.Lock()
+service_status_lock = threading.RLock()
+_service_control_lock = threading.Lock()
+_startup_toggles_pending = False
+_startup_keys_changed = False
+_shutting_down = False
 
 service_thread: Optional[threading.Thread] = None
 service_loop: Optional[asyncio.AbstractEventLoop] = None
 stop_event: Optional[asyncio.Event] = None
+
+
+class _ProbeSnapshot:
+    """Coalesce slow probes while allowing concurrent HTTP requests to return."""
+
+    def __init__(self, lifetime):
+        self.lifetime = lifetime
+        self._condition = threading.Condition()
+        self._busy = False
+        self._closed = False
+        self._snapshot = None
+
+    def read(self, key, probe):
+        with self._condition:
+            entry = self._snapshot
+            same_key = entry is not None and entry[0] == key
+            if same_key and (self._busy or time.monotonic() - entry[1] < self.lifetime):
+                return entry[2]
+            if self._busy or self._closed:
+                return None
+            self._busy = True
+        try:
+            result = probe()
+            with self._condition:
+                self._snapshot = (key, time.monotonic(), result)
+            return result
+        finally:
+            with self._condition:
+                self._busy = False
+                self._condition.notify_all()
+
+    def close(self):
+        with self._condition:
+            self._closed = True
+            self._condition.wait_for(lambda: not self._busy)
+            self._snapshot = None
+
+
+_input_devices_probe = _ProbeSnapshot(1.0)
+_vrchat_mic_probe = _ProbeSnapshot(3.0)
 
 
 def _snapshot_service_status() -> dict:
@@ -461,7 +507,7 @@ def get_config_dict():
             'text_fancy_style': sanitize_text_fancy_style(
                 getattr(config, 'TEXT_FANCY_STYLE', 'none')
             ),
-            'enable_reverse_translation': config.ENABLE_REVERSE_TRANSLATION,
+            'enable_reverse_translation': _reverse_translation_enabled(),
             'show_original_and_lang_tag': getattr(config, 'SHOW_ORIGINAL_AND_LANG_TAG', True),
         },
         # 麦克风控制配置
@@ -542,6 +588,41 @@ def _self_config_update():
 
 
 _config_write_lock = threading.RLock()
+
+
+def _reverse_translation_path():
+    return Path(get_persistent_data_path('reverse_translation.json'))
+
+
+def _load_reverse_translation_preference():
+    try:
+        data = json.loads(_reverse_translation_path().read_text(encoding='utf-8'))
+    except (OSError, ValueError):
+        return None
+    enabled = data.get('enabled') if isinstance(data, dict) else None
+    return enabled if type(enabled) is bool else None
+
+
+_saved_reverse_translation = _load_reverse_translation_preference()
+if _saved_reverse_translation is not None:
+    config.ENABLE_REVERSE_TRANSLATION = _saved_reverse_translation
+
+
+def _reverse_translation_enabled():
+    return bool(getattr(config, 'ENABLE_REVERSE_TRANSLATION', False))
+
+
+def _save_reverse_translation_preference(enabled):
+    from vr_overlay.settings import _replace_json
+
+    global _saved_reverse_translation
+    if enabled != _saved_reverse_translation:
+        path = _reverse_translation_path()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        _replace_json(path, {'enabled': enabled})
+        _saved_reverse_translation = enabled
+
+
 spatial_runtime = SpatialTranslationRuntime(_config_write_lock)
 
 
@@ -639,6 +720,16 @@ def update_config(config_data):
                 _restore_runtime_config(snapshot)
             return False, 'msg.asrSwitchFailed', redact(str(exc), secrets)[:500]
         with _self_config_update():
+            reverse_enabled = (config_data.get('translation') or {}).get('enable_reverse_translation')
+            if reverse_enabled is not None and (
+                reverse_enabled or _saved_reverse_translation is not None
+            ):
+                try:
+                    _save_reverse_translation_preference(reverse_enabled)
+                except OSError:
+                    return False, 'reverse.error', '回译设置保存失败'
+            if reverse_enabled is not None:
+                config.ENABLE_REVERSE_TRANSLATION = reverse_enabled
             callback = state.recognition_callback if state is not None else None
             confirm = (config_data.get('translation') or {}).get('self_confirm_before_send', config.SELF_CONFIRM_BEFORE_SEND)
             _set_self_confirm_mode(confirm, callback)
@@ -670,7 +761,7 @@ def _schedule_runtime_config(state, main_module, changes, mic_changed):
                 await main_module.apply_vrc_mic_sync(state)
             except Exception:
                 app.logger.warning('Could not apply VRChat microphone sync')
-    state.main_loop.create_task(apply())
+    state.schedule_runtime_task(apply)
 
 
 def _mic_sync_setting(data, mic):
@@ -708,6 +799,8 @@ def _update_config(config_data, self_model):
         if ('self_asr_glossary_fix_enabled' in translation
                 and type(translation['self_asr_glossary_fix_enabled']) is not bool):
             return False, 'msg.invalidGlossaryFixSetting', '热词音近纠偏开关必须为布尔值'
+        if 'enable_reverse_translation' in translation and type(translation['enable_reverse_translation']) is not bool:
+            return False, 'msg.invalidToggleSetting', '回译开关必须为布尔值'
         mic = config_data.get('mic_control', {})
         if not isinstance(mic, dict):
             return False, 'msg.invalidMicGainSetting', 'mic_control must be an object'
@@ -881,8 +974,6 @@ def _update_config(config_data, self_model):
                 config.REMOVE_TRAILING_PERIOD = bool(trans['remove_trailing_period'])
             if 'text_fancy_style' in trans:
                 config.TEXT_FANCY_STYLE = sanitize_text_fancy_style(trans['text_fancy_style'])
-            if 'enable_reverse_translation' in trans:
-                config.ENABLE_REVERSE_TRANSLATION = trans['enable_reverse_translation']
             if 'show_original_and_lang_tag' in trans:
                 config.SHOW_ORIGINAL_AND_LANG_TAG = bool(trans['show_original_and_lang_tag'])
         
@@ -1056,61 +1147,63 @@ def _update_config(config_data, self_model):
         return False, 'msg.configUpdateFailed', '配置更新失败'
 
 
+async def _drain_service_loop():
+    current = asyncio.current_task()
+    pending = [task for task in asyncio.all_tasks() if task is not current]
+    for task in pending:
+        task.cancel()
+    await asyncio.gather(*pending, return_exceptions=True)
+
+
 def run_service_async(initial_modes=None, *, keep_service_warm=False):
-    """在独立线程中运行异步服务；initial_modes 是服务起来后要启动的模式。"""
-    global service_loop, stop_event
-    
-    # 创建新的事件循环
-    service_loop = asyncio.new_event_loop()
-    asyncio.set_event_loop(service_loop)
+    """Own the service loop, including its default executor, until cleanup ends."""
+    global service_loop, stop_event, _startup_toggles_pending, _startup_keys_changed
+    loop = asyncio.new_event_loop()
+    service_loop = loop
+    asyncio.set_event_loop(loop)
 
     def _lifecycle_callback(lifecycle: str, recognition_active: Optional[bool] = None):
-        if lifecycle in {'starting', 'running'} and _get_service_lifecycle() == 'stopping':
-            from app_state import get_state
-            state = get_state()
-            if state is not None and state.stop_event is not None:
-                state.stop_event.set()
-            return
-        _set_service_status(
-            lifecycle=lifecycle,
-            recognition_active=recognition_active,
-        )
-    
-    # 导入main模块并运行
+        global stop_event, _startup_toggles_pending, _startup_keys_changed
+        from app_state import get_state
+        state = get_state()
+        with service_status_lock:
+            if lifecycle in {'starting', 'running'} and _get_service_lifecycle() == 'stopping':
+                if state is not None and state.stop_event is not None:
+                    state.stop_event.set()
+                return
+            if lifecycle == 'stopped':
+                return  # Publish stopped after the default executor has joined.
+            if lifecycle == 'starting':
+                stop_event = getattr(state, 'stop_event', None)
+            _set_service_status(lifecycle=lifecycle, recognition_active=recognition_active)
+            if lifecycle == 'running' and _startup_toggles_pending:
+                state.schedule_runtime_task(_apply_startup_toggles, state, _startup_keys_changed)
+                _startup_toggles_pending = _startup_keys_changed = False
+
     try:
         import main
-        # 在 main() 函数内部会创建新的 stop_event，所以这里不需要清除
-        service_loop.run_until_complete(
-            main.main(
-                keep_oscquery_alive=True,
-                lifecycle_callback=_lifecycle_callback,
-                initial_modes=initial_modes,
-                keep_alive_when_all_stopped=keep_service_warm,
-            )
-        )
-        # 运行完成后获取 main 模块中的 stop_event 引用
-        stop_event = main.stop_event
-    except Exception as e:
-        print(f'Service error: {e}')
+        loop.run_until_complete(main.main(
+            keep_oscquery_alive=True,
+            lifecycle_callback=_lifecycle_callback,
+            initial_modes=initial_modes,
+            keep_alive_when_all_stopped=keep_service_warm,
+        ))
+    except Exception as exc:
+        print(f'Service error: {exc}')
     finally:
-        service_loop.close()
-        service_loop = None
-        stop_event = None
-        _set_service_status(lifecycle='stopped', recognition_active=False)
-
-
-def _request_translator_context_clear():
-    try:
-        if service_loop is not None:
-            import main as main_module
-            clear_contexts = getattr(
-                main_module,
-                'clear_translator_contexts_compat',
-                lambda: None,
-            )
-            service_loop.call_soon_threadsafe(clear_contexts)
-    except Exception as e:
-        print(f'Error requesting translator context clear: {e}')
+        _set_service_status(lifecycle='stopping', recognition_active=False)
+        try:
+            loop.run_until_complete(_drain_service_loop())
+            loop.run_until_complete(loop.shutdown_asyncgens())
+            loop.run_until_complete(loop.shutdown_default_executor())
+        finally:
+            loop.close()
+            asyncio.set_event_loop(None)
+            with service_status_lock:
+                service_loop = None
+                stop_event = None
+                _startup_toggles_pending = _startup_keys_changed = False
+                _set_service_status(lifecycle='stopped', recognition_active=False)
 
 
 def _vrcx_context_endpoint_from_request() -> str:
@@ -1199,7 +1292,8 @@ def ui_language_route():
 @app.route('/api/config', methods=['GET'])
 def get_config():
     """获取配置"""
-    return jsonify(get_config_dict())
+    with _config_write_lock:
+        return jsonify({**get_config_dict(), 'reverse_translation_persisted': _saved_reverse_translation is not None})
 
 
 @app.route('/api/features', methods=['GET'])
@@ -1397,6 +1491,10 @@ def update_config_api():
     """更新配置"""
     try:
         config_data = request.json
+        translation = config_data.get('translation') if isinstance(config_data, dict) else None
+        if (isinstance(translation, dict) and 'enable_reverse_translation' in translation
+                and not _is_local_same_origin_request()):
+            return jsonify(success=False, message='forbidden'), 403
         success, message_id, message = update_config(config_data)
         if success:
             # 如果服务正在运行，通知主服务线程热应用运行时配置（无需重启识别线程）
@@ -1454,7 +1552,9 @@ def get_status():
     status['secondary_target_language'] = getattr(config, 'SECONDARY_TARGET_LANGUAGE', None) or ''
     status['others_target_language'] = getattr(config, 'OTHERS_TARGET_LANGUAGE', '') or ''
     status['spatial'] = _spatial_payload()
-    status['config_applied_at_ms'] = int(getattr(config, 'CONFIG_APPLIED_AT_MS', 0) or 0)
+    with _config_write_lock:
+        status['config_applied_at_ms'] = int(getattr(config, 'CONFIG_APPLIED_AT_MS', 0) or 0)
+        status['reverse_translation_enabled'] = _reverse_translation_enabled()
     from app_state import get_state
     state = get_state()
     status.update(_toggle_status(state))
@@ -1469,6 +1569,7 @@ def get_status():
     status['backend_boot_ms'] = int(getattr(config, 'BACKEND_BOOT_MS', 0) or 0)
     status['local_asr_ui_enabled'] = is_local_asr_ui_enabled()
     status['modes'] = _snapshot_mode_status()
+    status['others_status'] = _others_status(state, status['modes'])
     status['display_mode'] = _normalize_display_mode(getattr(config, 'DISPLAY_MODE', 'desktop'))
     status['desktop_overlay_enabled'] = _desktop_overlay_enabled()
     try:
@@ -1481,7 +1582,7 @@ def get_status():
         import vr_bridge
         status['vr_overlay'] = vr_bridge.overlay_status()
     except Exception:
-        status['vr_overlay'] = {'connected': False}
+        status['vr_overlay'] = {'connected': False, 'ready': False, 'applied_reset_version': 0}
     return jsonify(status)
 
 
@@ -1540,6 +1641,16 @@ def _snapshot_mode_status() -> dict:
     return modes
 
 
+def _others_status(state, modes):
+    registry = getattr(state, 'others_speaker_registry', None)
+    return {
+        'enabled': modes['others'] == 'running',
+        'capture_status': getattr(state, 'others_capture_status', 'idle'),
+        'capture_pid': getattr(state, 'others_capture_pid', None),
+        'speaker_count': int(registry.count) if registry is not None else 0,
+    }
+
+
 # 服务还在 starting 时收到的启动请求，服务起来后补上
 _pending_modes: set = set()
 _pending_modes_lock = threading.Lock()
@@ -1567,13 +1678,21 @@ def _wait_for_lifecycle(targets: set, timeout: float) -> str:
 
 def _start_service_thread(modes, *, keep_service_warm=False) -> None:
     global service_thread
-    backend = _sanitize_preferred_backend(config.PREFERRED_ASR_BACKEND)
-    _set_service_status(lifecycle='starting', recognition_active=False, backend=backend)
-    service_thread = threading.Thread(
-        target=run_service_async, args=(tuple(modes),),
-        kwargs={'keep_service_warm': keep_service_warm}, daemon=True,
-    )
-    service_thread.start()
+    with _service_control_lock:
+        if _shutting_down or _get_service_lifecycle() != 'stopped':
+            raise RuntimeError('服务正在启动或停止，请稍后再试')
+        backend = _sanitize_preferred_backend(config.PREFERRED_ASR_BACKEND)
+        _set_service_status(lifecycle='starting', recognition_active=False, backend=backend)
+        service_thread = threading.Thread(
+            target=run_service_async, args=(tuple(modes),),
+            kwargs={'keep_service_warm': keep_service_warm}, daemon=True,
+        )
+        try:
+            service_thread.start()
+        except BaseException:
+            service_thread = None
+            _set_service_status(lifecycle='stopped', recognition_active=False)
+            raise
 
 
 @app.route('/api/toggles', methods=['GET', 'POST'])
@@ -1616,11 +1735,8 @@ def toggles_route():
                             keep_service_warm=warm_requested, retry_modes=keys_changed,
                         )
                     elif lifecycle == 'starting':
-                        # The initial mode list may already have been captured by the service thread.
-                        threading.Thread(target=_apply_toggles_after_start, daemon=True).start()
+                        _queue_startup_toggles(keys_changed)
                 except Exception:
-                    if lifecycle == 'stopped':
-                        _set_service_status(lifecycle='stopped', recognition_active=False)
                     success, code, message = False, 503, '无法更新翻译开关'
         panel_options = data.get('panel_options')
         if success and isinstance(panel_options, dict):
@@ -1632,16 +1748,29 @@ def toggles_route():
                     'config_applied_at_ms': config.CONFIG_APPLIED_AT_MS}), code
 
 
-def _apply_toggles_after_start():
-    if _wait_for_lifecycle({'running', 'stopped'}, 60.0) == 'running':
-        import main as main_module
-        try:
-            with _config_write_lock:
-                main_module.submit_runtime_action(
-                    main_module.set_mode_toggles, _toggle_status(config_only=True)['toggles'],
+def _queue_startup_toggles(keys_changed):
+    global _startup_toggles_pending, _startup_keys_changed
+    from app_state import get_state
+    with service_status_lock:
+        lifecycle = _get_service_lifecycle()
+        if lifecycle == 'starting':
+            _startup_toggles_pending = True
+            _startup_keys_changed |= keys_changed
+        elif lifecycle == 'running':
+            state = get_state()
+            if state is not None and state.main_loop is not None:
+                state.main_loop.call_soon_threadsafe(
+                    state.schedule_runtime_task, _apply_startup_toggles, state, keys_changed,
                 )
-        except RuntimeError:
-            pass
+
+
+async def _apply_startup_toggles(state, keys_changed):
+    import main
+    if keys_changed:
+        main.reinitialize_translator_compat()
+    await main.set_mode_toggles(
+        state, _toggle_status(config_only=True)['toggles'], retry_modes=keys_changed,
+    )
 
 
 @app.route('/api/modes/start', methods=['POST'])
@@ -1675,16 +1804,17 @@ def start_modes_route():
         return jsonify({'success': False, 'message': '服务正在停止，请稍后再试', 'lifecycle': lifecycle}), 409
 
     if lifecycle == 'stopped':
-        try:
-            with _config_write_lock:
-                _store_toggles(dict.fromkeys(SERVICE_MODES, False) | dict.fromkeys(modes, True))
-                config.bump_config_applied_at_ms()
-                _start_service_thread(modes)
-        except Exception as e:
-            _set_service_status(lifecycle='stopped', recognition_active=False)
-            return jsonify({'success': False, 'message': f'启动失败: {e}'}), 500
-        return jsonify({'success': True, 'lifecycle': 'starting', 'modes': modes,
-                        'message': '服务启动中', **extra})
+        with _config_write_lock:
+            lifecycle = _get_service_lifecycle()
+            if lifecycle == 'stopped':
+                try:
+                    _store_toggles(dict.fromkeys(SERVICE_MODES, False) | dict.fromkeys(modes, True))
+                    config.bump_config_applied_at_ms()
+                    _start_service_thread(modes)
+                except Exception as exc:
+                    return jsonify({'success': False, 'message': f'启动失败: {exc}'}), 500
+                return jsonify({'success': True, 'lifecycle': 'starting', 'modes': modes,
+                                'message': '服务启动中', **extra})
 
     if lifecycle == 'starting':
         with _pending_modes_lock:
@@ -1735,9 +1865,13 @@ def stop_modes_route():
             return jsonify({'success': True, 'lifecycle': 'stopped', 'message': '未在运行'})
     try:
         import main as main_module
-        main_module.submit_mode_action('stop', modes)
+        results = main_module.submit_mode_action('stop', modes)
     except Exception as e:
         return jsonify({'success': False, 'message': f'停止失败: {e}'}), 500
+    failed = {mode: message for mode, (ok, message) in (results or {}).items() if not ok}
+    if failed:
+        return jsonify(success=False, lifecycle=_get_service_lifecycle(),
+                       message='；'.join(failed.values()), modes=_snapshot_mode_status()), 409
     # 如果这是最后一个模式，服务会自己退出；等一下让状态落定
     _wait_for_lifecycle({'stopped', 'running'}, 12.0)
     return jsonify({'success': True, 'lifecycle': _get_service_lifecycle(), 'message': '已停止'})
@@ -1747,6 +1881,9 @@ def get_subtitles():
     """获取最新的一条字幕状态"""
     from app_state import get_state
     confirmation = self_confirm.payload(get_state())
+    with _config_write_lock:
+        reverse_enabled = _reverse_translation_enabled()
+        applied_ms = int(getattr(config, 'CONFIG_APPLIED_AT_MS', 0) or 0)
     try:
         import sys
         if 'main' in sys.modules:
@@ -1758,7 +1895,7 @@ def get_subtitles():
                 state['lifecycle'] = snapshot['lifecycle']
                 state.update(_toggle_status())
                 state['modes'] = _snapshot_mode_status()
-                state['show_reverse_translation'] = bool(getattr(config, 'ENABLE_REVERSE_TRANSLATION', False))
+                state['show_reverse_translation'] = state['reverse_translation_enabled'] = reverse_enabled
                 state['target_language'] = config.TARGET_LANGUAGE
                 state['others_target_language'] = (
                     canonicalize_output_language(
@@ -1767,7 +1904,7 @@ def get_subtitles():
                     or canonicalize_output_language(getattr(config, 'TARGET_LANGUAGE', None))
                     or 'zh-CN'
                 )
-                state['config_applied_at_ms'] = int(getattr(config, 'CONFIG_APPLIED_AT_MS', 0) or 0)
+                state['config_applied_at_ms'] = applied_ms
                 state['backend_boot_ms'] = int(getattr(config, 'BACKEND_BOOT_MS', 0) or 0)
                 live = get_state()
                 others = getattr(live, 'others_subtitles_state', getattr(m, 'others_subtitles_state', None))
@@ -1779,32 +1916,7 @@ def get_subtitles():
                     }
                 else:
                     state['others'] = {'display': '', 'ongoing': False, 'lines': []}
-                # 翻译他人运行状态
-                try:
-                    from app_state import get_state
-                    app_state = get_state()
-                    if app_state is not None:
-                        registry = getattr(app_state, 'others_speaker_registry', None)
-                        state['others_status'] = {
-                            'enabled': _snapshot_mode_status()['others'] == 'running',
-                            'capture_status': getattr(app_state, 'others_capture_status', 'idle'),
-                            'capture_pid': getattr(app_state, 'others_capture_pid', None),
-                            'speaker_count': int(registry.count) if registry is not None else 0,
-                        }
-                    else:
-                        state['others_status'] = {
-                            'enabled': _snapshot_mode_status()['others'] == 'running',
-                            'capture_status': 'idle',
-                            'capture_pid': None,
-                            'speaker_count': 0,
-                        }
-                except Exception:
-                    state['others_status'] = {
-                        'enabled': _snapshot_mode_status()['others'] == 'running',
-                        'capture_status': 'idle',
-                        'capture_pid': None,
-                        'speaker_count': 0,
-                    }
+                state['others_status'] = _others_status(live, _snapshot_mode_status())
                 state.update(confirmation)
                 return jsonify(state)
     except Exception:
@@ -1817,7 +1929,8 @@ def get_subtitles():
         "translated": "",
         "reverse_translated": "",
         "ongoing": False,
-        "show_reverse_translation": bool(getattr(config, 'ENABLE_REVERSE_TRANSLATION', False)),
+        "show_reverse_translation": reverse_enabled,
+        "reverse_translation_enabled": reverse_enabled,
         "running": _snapshot_service_status()['running'],
         "lifecycle": _snapshot_service_status()['lifecycle'],
         "target_language": config.TARGET_LANGUAGE,
@@ -1826,15 +1939,10 @@ def get_subtitles():
             or canonicalize_output_language(getattr(config, 'TARGET_LANGUAGE', None))
             or 'zh-CN'
         ),
-        "config_applied_at_ms": int(getattr(config, 'CONFIG_APPLIED_AT_MS', 0) or 0),
+        "config_applied_at_ms": applied_ms,
         "backend_boot_ms": int(getattr(config, 'BACKEND_BOOT_MS', 0) or 0),
         "others": {"display": "", "ongoing": False, "lines": []},
-        "others_status": {
-            "enabled": _snapshot_mode_status()['others'] == 'running',
-            "capture_status": "idle",
-            "capture_pid": None,
-            "speaker_count": 0,
-        },
+        "others_status": _others_status(None, _snapshot_mode_status()),
         **confirmation,
     })
 
@@ -2032,6 +2140,28 @@ def self_confirm_route(action):
         _set_self_confirm_mode(enabled, state.recognition_callback if state else None)
         applied_ms = config.bump_config_applied_at_ms()
     return jsonify(success=True, self_confirm_mode=enabled, config_applied_at_ms=applied_ms)
+
+
+@app.route('/api/reverse-translation/mode', methods=['POST'])
+def reverse_translation_mode_route():
+    if not _same_origin_request():
+        return jsonify(success=False, message='forbidden'), 403
+    data, error = _read_self_action()
+    if error:
+        return error
+    enabled = data.get('enabled')
+    if type(enabled) is not bool:
+        return jsonify(success=False, message='invalid_request'), 400
+    with _config_write_lock, _self_config_update():
+        try:
+            _save_reverse_translation_preference(enabled)
+        except OSError:
+            return jsonify(success=False, message='reverse.error'), 500
+        config.ENABLE_REVERSE_TRANSLATION = enabled
+        config.bump_config_applied_at_ms()
+    import vr_bridge
+    vr_bridge.request_update()
+    return jsonify(success=True, enabled=enabled)
 
 
 @app.route('/api/self-correction/undo', methods=['POST'])
@@ -2457,8 +2587,13 @@ def list_input_devices():
     selected_id = getattr(config, 'MIC_DEVICE_ID', None)
     try:
         from audio_devices import audio_devices
-        with hold_portaudio("list_input_devices"):
-            data = audio_devices.list_inputs()
+        def enumerate_devices():
+            with hold_portaudio("list_input_devices"):
+                return audio_devices.list_inputs()
+
+        data = _input_devices_probe.read(audio_devices, enumerate_devices)
+        if data is None:
+            return jsonify(devices=[], selected_id=selected_id, pending=True), 202
         listed = [d for d in data.get('devices', []) if d.get('id')]
         default_id = data.get('default_id')
         if default_id is None and data.get('default_index') is not None:
@@ -2488,66 +2623,38 @@ def udp_port_check():
     return jsonify({'success': True, **_osc_udp_port_status_payload()})
 
 
+def _request_service_stop(*, running_only=False):
+    with _service_control_lock, service_status_lock:
+        lifecycle = _get_service_lifecycle()
+        thread = service_thread
+        if lifecycle == 'stopped' or (running_only and lifecycle != 'running'):
+            return lifecycle, thread
+        if lifecycle != 'stopping':
+            _set_service_status(lifecycle='stopping', recognition_active=False)
+            if stop_event is not None and service_loop is not None:
+                service_loop.call_soon_threadsafe(stop_event.set)
+        return lifecycle, thread
+
+
 @app.route('/api/service/stop', methods=['POST'])
 def stop_service():
     """停止服务"""
-    global stop_event
-    
-    current_lifecycle = _get_service_lifecycle()
-    if current_lifecycle == 'stopped':
-        return jsonify({'success': False, 'message_id': 'msg.serviceNotRunning', 'message': '服务未运行'})
-    if current_lifecycle == 'stopping':
-        return jsonify({
-            'success': True,
-            'message_id': 'msg.serviceStopping',
-            'message': '服务正在停止',
-            'lifecycle': 'stopping',
-        })
-
-    try:
-        # 从 main 模块获取最新的 stop_event（starting 阶段可能尚未初始化，需容错）
-        import main
-        _request_translator_context_clear()
-        _set_service_status(lifecycle='stopping', recognition_active=False)
-        current_stop_event = getattr(main, 'stop_event', None)
-
-        if current_stop_event is not None and service_loop:
-            service_loop.call_soon_threadsafe(current_stop_event.set)
-
-        # 等待线程结束（最多10秒）
-        if service_thread:
-            service_thread.join(timeout=10)
-
-        still_alive = bool(service_thread and service_thread.is_alive())
-        if still_alive:
-            return jsonify({
-                'success': True,
-                'message_id': 'msg.serviceStopping',
-                'message': '服务正在停止',
-                'lifecycle': 'stopping',
-            })
-
-        _set_service_status(lifecycle='stopped', recognition_active=False)
-        stop_event = None
-        return jsonify({
-            'success': True,
-            'message_id': 'msg.serviceStopped',
-            'message': '服务已停止',
-            'lifecycle': 'stopped',
-        })
-    except Exception as e:
-        print(f'Error stopping service: {e}')
-        _set_service_status(lifecycle='stopped', recognition_active=False)
-        return jsonify({'success': False, 'message_id': 'msg.stopFailed', 'message': '停止失败'}), 500
+    lifecycle, thread = _request_service_stop()
+    if lifecycle == 'stopped':
+        return jsonify(success=False, message_id='msg.serviceNotRunning', message='服务未运行')
+    if lifecycle != 'stopping' and thread is not None:
+        thread.join(timeout=10)
+    if thread is not None and thread.is_alive():
+        return jsonify(success=True, message_id='msg.serviceStopping', message='服务正在停止',
+                       lifecycle='stopping')
+    return jsonify(success=True, message_id='msg.serviceStopped', message='服务已停止', lifecycle='stopped')
 
 
 @app.route('/api/service/restart', methods=['POST'])
 def restart_service():
     """重启服务"""
-    global service_thread, stop_event
-    
     if _get_service_lifecycle() != 'running':
-        return jsonify({'success': False, 'message_id': 'msg.noRestartNeeded', 'message': '服务未运行，无需重启'})
+        return jsonify(success=False, message_id='msg.noRestartNeeded', message='服务未运行，无需重启')
 
     udp_status = None
     if (
@@ -2557,28 +2664,18 @@ def restart_service():
         udp_status = _osc_udp_port_status_payload()
 
     try:
-        # 从 main 模块获取最新的 stop_event
-        import main
         from app_state import get_state
         state = get_state()
         keep_service_warm = bool(getattr(state, 'keep_alive_when_all_stopped', False))
         modes = tuple(mode for mode in SERVICE_MODES if getattr(state, f'{mode}_enabled', False))
-        _request_translator_context_clear()
-        _set_service_status(lifecycle='stopping', recognition_active=False)
-        current_stop_event = main.stop_event
-        
-        # 先停止
-        if current_stop_event and service_loop:
-            service_loop.call_soon_threadsafe(current_stop_event.set)
-        
-        if service_thread:
-            service_thread.join(timeout=10)
-        
-        stop_event = None
-        if service_thread and service_thread.is_alive():
-            return jsonify(success=False, lifecycle='stopping', message='服务正在停止，请稍后再试'), 409
+        lifecycle, thread = _request_service_stop(running_only=True)
+        if lifecycle != 'running':
+            return jsonify(success=False, lifecycle=lifecycle, message='服务状态已变化，请稍后再试'), 409
+        if thread is not None:
+            thread.join(timeout=10)
+            if thread.is_alive():
+                return jsonify(success=False, lifecycle='stopping', message='服务正在停止，请稍后再试'), 409
         _start_service_thread(modes, keep_service_warm=keep_service_warm)
-
         return jsonify({
             'success': True,
             'message_id': 'msg.serviceRestarted',
@@ -2587,10 +2684,9 @@ def restart_service():
             **(udp_status or {}),
             **_vrchat_osc_warning_payload(udp_status),
         })
-    except Exception as e:
-        _set_service_status(lifecycle='stopped', recognition_active=False)
-        print(f'Error restarting service: {e}')
-        return jsonify({'success': False, 'message_id': 'msg.restartFailed', 'message': '重启失败'}), 500
+    except Exception as exc:
+        print(f'Error restarting service: {exc}')
+        return jsonify(success=False, message_id='msg.restartFailed', message='重启失败'), 500
 
 
 @app.route('/api/config/defaults', methods=['GET'])
@@ -2837,47 +2933,47 @@ def test_custom_api_route():
 # ============================================================================
 # VRChat 麦克风状态
 # ============================================================================
+@app.route('/api/vrchat-mic-status', methods=['GET'])
 @app.route('/api/vrchat/mic-status', methods=['GET'])
 def vrchat_mic_status_route():
     """获取 VRChat 麦克风状态（检测 + 运行态）。"""
     try:
+        from app_state import get_state
+        from osc_manager import osc_manager
         from vrchat_detector import get_mic_status
+
         detection_enabled = bool(getattr(config, 'VRCHAT_MIC_DETECTION_ENABLED', True))
         user_open = getattr(config, 'VRCHAT_MIC_USER_OPEN', None)
-        has_override = user_open is not None
+        mute_value = osc_manager.last_mute_value
+        state = get_state()
+        sample = getattr(state, 'vrchat_mic_snapshot', None)
 
-        # 服务运行中时优先读运行态
-        import main as main_module
-        live_open = None
-        live_detail = ''
-        state = main_module.get_state()
-        if state is not None:
-            live_open = getattr(state, 'vrchat_mic_open', None)
-            live_detail = getattr(state, 'vrchat_mic_detail', '')
+        def detect():
+            status = get_mic_status(user_assumed_open=user_open, has_user_override=user_open is not None,
+                                    pushed_mute_self=mute_value)
+            return time.time(), status.to_dict()
 
-        from osc_manager import osc_manager as _osc_manager
-        status = get_mic_status(user_assumed_open=user_open, has_user_override=has_override,
-                                pushed_mute_self=_osc_manager.last_mute_value)
-        data = status.to_dict()
-        data['sync_vrc_mic_state'] = data['enable_mic_control'] = bool(config.SYNC_VRC_MIC_STATE)
-        if not config.SYNC_VRC_MIC_STATE:
-            live_open, live_detail = True, ''
+        if sample is not None and sample[:2] == (user_open, mute_value) and time.time() - sample[2] < 5.0:
+            checked_at, raw = sample[2:]
+        else:
+            cached = _vrchat_mic_probe.read((get_mic_status, user_open, mute_value), detect)
+            if cached is None:
+                return jsonify(pending=True), 202
+            checked_at, raw = cached
+
+        data = dict(raw)
+        sync = bool(config.SYNC_VRC_MIC_STATE)
+        live_open = getattr(state, 'vrchat_mic_open', None) if sync else True
+        live_detail = getattr(state, 'vrchat_mic_detail', '') if sync else ''
         if live_open is not None:
             data['live_open'] = live_open
         if live_detail:
             data['live_detail'] = live_detail
-
-        checked_at = None
-        if state is not None:
-            checked_at = getattr(state, 'vrchat_mic_checked_at', None)
-        if checked_at is None:
-            import time as _time
-            checked_at = _time.time()
-        data['checked_at'] = checked_at
-
-        data['detection_enabled'] = detection_enabled
-        data['user_open'] = user_open
-        data['has_user_override'] = has_override
+        data.update(
+            sync_vrc_mic_state=sync, enable_mic_control=sync, detection_enabled=detection_enabled,
+            user_open=user_open, has_user_override=user_open is not None,
+            checked_at=getattr(state, 'vrchat_mic_checked_at', None) or checked_at,
+        )
         return jsonify(data)
     except Exception as exc:
         return jsonify({'success': False, 'message': str(exc)}), 500
@@ -3087,21 +3183,31 @@ _vr_commands_lock = threading.Lock()
 
 
 def _queue_vr_command(command: dict) -> dict:
-    now = time.time()
+    from vr_overlay import settings as vr_settings
+
     with _vr_commands_lock:
+        now = time.time()
         seq = int(now * 1000)
         if _vr_commands and seq <= _vr_commands[-1]['seq']:
             seq = _vr_commands[-1]['seq'] + 1
-        item = dict(command, seq=seq, at=now)
+        item = dict(command, seq=seq, at=now, overlay_reset_version=vr_settings.read_overlay_reset_version())
         _vr_commands.append(item)
         del _vr_commands[:-8]
     return item
 
 
-def _recent_vr_commands() -> list:
-    cutoff = time.time() - VR_COMMAND_TTL
+def _vr_command_snapshot() -> dict:
+    from vr_overlay import settings as vr_settings
+
     with _vr_commands_lock:
-        return [{k: v for k, v in c.items() if k != 'at'} for c in _vr_commands if c['at'] >= cutoff]
+        version = vr_settings.read_overlay_reset_version()
+        cutoff = time.time() - VR_COMMAND_TTL
+        return {
+            'overlay_reset_version': version,
+            'commands': [{k: v for k, v in command.items() if k not in ('at', 'overlay_reset_version')}
+                         for command in _vr_commands
+                         if command['at'] >= cutoff and command['overlay_reset_version'] == version],
+        }
 
 
 @app.route('/api/vr/wrist', methods=['POST'])
@@ -3125,11 +3231,25 @@ def vr_wrist_route():
     })
 
 
+@app.post('/api/vr/reset-overlay-position')
+def vr_reset_overlay_position_route():
+    if not _is_local_same_origin_request():
+        return jsonify(success=False, error_code='forbidden'), 403
+    import vr_bridge
+    from vr_overlay import settings as vr_settings
+
+    try:
+        with _vr_commands_lock:
+            version = vr_settings.Settings(vr_settings.SETTINGS_PATH).reset_overlay_position()
+    except (OSError, ValueError):
+        app.logger.exception('Unable to save the VR overlay position reset')
+        return jsonify(success=False, error_code='overlay_reset_write_failed'), 500
+    status = 'pending' if _vr_overlay_enabled() and vr_bridge.overlay_status()['ready'] else 'saved'
+    return jsonify(success=True, status=status, overlay_reset_version=version)
+
+
 def _vr_payload() -> dict:
     """推给 VR 附属程序的完整状态（vr_bridge 每 150ms 取一次）。"""
-    with _config_write_lock:
-        vr_enabled = _vr_overlay_enabled()
-        applied_ms = config.CONFIG_APPLIED_AT_MS
     import sys as _sys
     m = _sys.modules.get('main')
     self_state = (
@@ -3159,6 +3279,11 @@ def _vr_payload() -> dict:
     with _self_action_lock:
         confirmation = self_confirm.payload(app_state)
         action_at = _self_action_at
+    with _config_write_lock:
+        vr_enabled = _vr_overlay_enabled()
+        reverse_enabled = _reverse_translation_enabled()
+        applied_ms = config.CONFIG_APPLIED_AT_MS
+        vr_commands = _vr_command_snapshot()
     return {
         **confirmation,
         **_toggle_status(app_state),
@@ -3168,6 +3293,7 @@ def _vr_payload() -> dict:
         'ui_language': __import__('ui_locale').current_ui_language(),
         'display_mode': _normalize_display_mode(getattr(config, 'DISPLAY_MODE', 'desktop')),
         'vr_overlay_enabled': vr_enabled,
+        'reverse_translation_enabled': reverse_enabled,
         'lifecycle': _get_service_lifecycle(),
         'modes': _snapshot_mode_status(),
         'self': {
@@ -3189,7 +3315,7 @@ def _vr_payload() -> dict:
             ),
         },
         'spatial': _spatial_payload(),
-        'commands': _recent_vr_commands(),
+        **vr_commands,
     }
 
 
@@ -3260,6 +3386,8 @@ def vr_overlay_enabled_route():
 def vr_hello_route():
     """VR 附属程序每 2 秒报到一次，也能在 UDP 停止时拿到开关状态。"""
     import vr_bridge
+    from vr_overlay.settings import read_overlay_reset_version
+
     vr_bridge.mark_overlay_seen(request.get_json(silent=True) or {})
     with _config_write_lock:
         return jsonify({
@@ -3268,6 +3396,7 @@ def vr_hello_route():
             'vr_overlay_enabled': _vr_overlay_enabled(),
             'config_applied_at_ms': config.CONFIG_APPLIED_AT_MS,
             'udp_port': int(getattr(config, 'VR_OVERLAY_UDP_PORT', 5012)),
+            'overlay_reset_version': read_overlay_reset_version(),
         })
 
 
@@ -3835,6 +3964,23 @@ def _ensure_vr_bridge() -> None:
         print(f'[VR] 推送线程启动失败: {e}')
 
 
+def shutdown_ui_runtime():
+    global _shutting_down
+    with _service_control_lock:
+        _shutting_down = True
+    _, thread = _request_service_stop()
+    if thread is not None and thread is not threading.current_thread():
+        thread.join()
+    _input_devices_probe.close()
+    _vrchat_mic_probe.close()
+    from vr_bridge import stop_bridge
+    from vrchat_detector import close_detector
+    stop_bridge()
+    close_detector()
+    from osc_manager import osc_manager
+    asyncio.run(osc_manager.stop_server())
+
+
 def control_port_in_use(port: int = 5001) -> bool:
     """5001 上已经有服务在听（另一个甘岚翻译）。
 
@@ -3859,4 +4005,7 @@ if __name__ == '__main__':
     print('按 Ctrl+C 退出')
     print('='*60)
     _ensure_vr_bridge()
-    app.run(host='127.0.0.1', port=5001, debug=False)
+    try:
+        app.run(host='127.0.0.1', port=5001, debug=False)
+    finally:
+        shutdown_ui_runtime()

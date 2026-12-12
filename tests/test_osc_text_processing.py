@@ -53,15 +53,12 @@ def test_stopping_self_clears_typing_only_for_current_generation(monkeypatch, de
             ipc._writer = writer
         monkeypatch.setattr(manager, '_ipc_client', ipc)
         state = AppState()
-        tasks = []
-        create_task = asyncio.create_task
-        with patch('main.asyncio.create_task', side_effect=lambda coro: tasks.append(create_task(coro))):
-            main._set_lane_gate(state, 'self', False)
-            if invalidated_by == 'generation':
-                state.bump_audio_send_generation()
-            elif invalidated_by == 'recognition':
-                state.recognition_active = True
-        await asyncio.gather(*tasks)
+        main._set_lane_gate(state, 'self', False)
+        if invalidated_by == 'generation':
+            state.bump_audio_send_generation()
+        elif invalidated_by == 'recognition':
+            state.recognition_active = True
+        await state.drain_runtime_tasks()
         assert writer.write.call_count == int(delegated and invalidated_by is None)
         assert send_osc.call_count == int(not delegated and invalidated_by is None)
 

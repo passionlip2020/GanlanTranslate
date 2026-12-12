@@ -30,6 +30,9 @@ from vrcx_context_bridge import build_asr_context_text
 
 __all__ = ["QwenSpeechRecognizer"]
 
+_SESSION_FINISH_TIMEOUT = 5
+_MAX_CLOSING_CONVERSATIONS = 4
+
 
 class _QwenOmniCallbackAdapter(OmniRealtimeCallback):
     """Bridge Qwen realtime callbacks to the generic recognizer callback."""
@@ -49,12 +52,14 @@ class _QwenOmniCallbackAdapter(OmniRealtimeCallback):
 
     def detach(self) -> None:
         self._conversation = None
+        self._items.clear()
 
     # ------------------------------------------------------------------
     # OmniRealtimeCallback interface
     # ------------------------------------------------------------------
     def on_open(self) -> None:  # type: ignore[override]
-        self._user_callback.on_session_started()
+        if self._conversation is not None:
+            self._user_callback.on_session_started()
 
     def on_close(self, code, msg) -> None:  # type: ignore[override]
         print(f"[WebSocket] Connection closed: code={code}, msg={msg}")
@@ -62,9 +67,13 @@ class _QwenOmniCallbackAdapter(OmniRealtimeCallback):
             self._user_callback.on_session_stopped()
 
     def on_event(self, message: Dict[str, Any]) -> None:  # type: ignore[override]
-        if not isinstance(message, dict):
+        if self._conversation is None or not isinstance(message, dict):
             return
         event_type = message.get("type")
+        if event_type not in ("conversation.item.input_audio_transcription.completed", "session.finished"):
+            with self._recognizer._lock:
+                if self._recognizer._adapter is not self:
+                    return
         if event_type == "session.created":
             self._handle_session_created(message)
         elif event_type == "session.updated":
@@ -149,12 +158,12 @@ class _QwenOmniCallbackAdapter(OmniRealtimeCallback):
             else:
                 result = transcript
 
-            if self._recognizer._should_emit_server_final_result():
+            if self._recognizer._should_emit_server_final_result(self):
                 event = RecognitionEvent(text=result, is_final=True, raw=message)
                 self._user_callback.on_result(event)
         if item_id:
             self._items.pop(item_id, None)
-            self._recognizer._mark_transcription_item_done(item_id)
+            self._recognizer._mark_transcription_item_done(item_id, self)
 
     def _handle_transcription_failed(self, message: Dict[str, Any]) -> None:
         item_id = message.get("item_id")
@@ -200,10 +209,11 @@ class QwenSpeechRecognizer(SpeechRecognizer):
         self._suppressed_server_final_sequence: Optional[int] = None
         self._closing_conversations: Dict[
             _QwenOmniCallbackAdapter,
-            OmniRealtimeConversation,
+            tuple[OmniRealtimeConversation, threading.Timer, threading.Event],
         ] = {}
         self._keepalive_thread: Optional[threading.Thread] = None
-        self._keepalive_stop_event = threading.Event()
+        self._keepalive_stop_event: Optional[threading.Event] = None
+        self._keepalive_conversation = None
         self._connection_closed: bool = False  # 标记连接是否已关闭
         self._should_run: bool = False  # 标记服务是否应该运行（用于自动重连）
 
@@ -275,8 +285,6 @@ class QwenSpeechRecognizer(SpeechRecognizer):
             self._active_transcription_item_ids.clear()
             self._pending_transcription_corpus_text = None
 
-        conversation = self._conversation
-        assert conversation is not None  # for type checkers
         try:
             refresh_system_proxy_env()
             conversation.connect()
@@ -284,13 +292,15 @@ class QwenSpeechRecognizer(SpeechRecognizer):
             update_kwargs = self._build_update_session_kwargs(corpus_text)
             conversation.update_session(**update_kwargs)
             with self._lock:
+                if self._conversation is not conversation:
+                    raise RuntimeError("Qwen session closed during connection setup")
                 self._applied_transcription_corpus_text = corpus_text
             
             # 启动心跳线程
-            self._start_keepalive()
+            self._start_keepalive(conversation)
             print("[WebSocket] Connection established successfully.")
         except Exception:
-            self._teardown_conversation(close=True)
+            self._teardown_conversation(expected=conversation)
             raise
 
     def stop(self) -> None:
@@ -306,23 +316,13 @@ class QwenSpeechRecognizer(SpeechRecognizer):
 
         self._cancel_pause_finalize_timer()
         
-        # 停止心跳线程
-        self._stop_keepalive()
-
         with self._lock:
-            closing_conversations = list(self._closing_conversations.values())
-            self._closing_conversations.clear()
-        
-        conversation = self._teardown_conversation(close=False)
-        if conversation is not None and commit and not self._enable_turn_detection:
-            with suppress(Exception):
-                conversation.commit()
-        if conversation is not None:
-            with suppress(Exception):
-                conversation.close()
-        for closing_conversation in closing_conversations:
-            with suppress(Exception):
-                closing_conversation.close()
+            closing = [self._pop_closing_locked(adapter) for adapter in list(self._closing_conversations)]
+
+        self._teardown_conversation(commit=commit and not self._enable_turn_detection)
+        for conversation in closing:
+            self._close_conversation(conversation)
+        self._stop_keepalive()
         with self._lock:
             self._paused = False
             self._last_partial_text = ""
@@ -359,6 +359,7 @@ class QwenSpeechRecognizer(SpeechRecognizer):
         
         self._refresh_dynamic_transcription_context()
         conversation = self._require_conversation()
+        self._start_keepalive(conversation)
         audio_b64 = base64.b64encode(data).decode("ascii")
         try:
             conversation.append_audio(audio_b64)
@@ -366,12 +367,15 @@ class QwenSpeechRecognizer(SpeechRecognizer):
             print(f"[WebSocket] Error sending audio: {e}")
             # 标记连接已关闭，下次发送时会尝试重连
             with self._lock:
-                self._connection_closed = True
+                if self._conversation is conversation:
+                    self._connection_closed = True
             raise
 
     def pause(self) -> None:
         conversation: Optional[OmniRealtimeConversation] = None
         adapter: Optional[_QwenOmniCallbackAdapter] = None
+        expired = None
+        finished = None
         with self._lock:
             if self._paused:
                 return
@@ -382,21 +386,33 @@ class QwenSpeechRecognizer(SpeechRecognizer):
             conversation = self._conversation
             adapter = self._adapter
             if conversation is not None and adapter is not None:
-                self._closing_conversations[adapter] = conversation
+                if len(self._closing_conversations) >= _MAX_CLOSING_CONVERSATIONS:
+                    expired = self._pop_closing_locked(next(iter(self._closing_conversations)))
+                timer = threading.Timer(_SESSION_FINISH_TIMEOUT, self._expire_conversation, args=(adapter,))
+                timer.daemon = True
+                finished = threading.Event()
+                self._closing_conversations[adapter] = conversation, timer, finished
+                timer.start()
+                self._signal_keepalive_locked()
                 self._conversation = None
                 self._adapter = None
                 self._connection_closed = True
 
         self._cancel_pause_finalize_timer()
 
-        if conversation is not None:
+        if expired is not None:
+            self._close_conversation(expired)
+        if conversation is not None and finished is not None:
             try:
-                self._stop_keepalive()
-                self._finish_conversation(conversation)
+                # Own the deadline and close once, even when the SDK never receives a reply.
+                conversation.end_session_async()
+                if not finished.wait(_SESSION_FINISH_TIMEOUT):
+                    self._expire_conversation(adapter)
             except Exception as e:
                 print(f"[WebSocket] Error finishing session on pause: {e}")
-                with suppress(Exception):
-                    conversation.close()
+                self._expire_conversation(adapter)
+            finally:
+                self._stop_keepalive(conversation)
 
     def resume(self) -> None:
         should_reconnect = False
@@ -444,10 +460,17 @@ class QwenSpeechRecognizer(SpeechRecognizer):
                 return
             self._last_partial_text = text
 
-    def _should_emit_server_final_result(self) -> bool:
-        self._cancel_pause_finalize_timer()
+    def _should_emit_server_final_result(self, adapter) -> bool:
         pause_elapsed_ms: Optional[int] = None
         with self._lock:
+            if self._adapter is not adapter:
+                if adapter not in self._closing_conversations:
+                    return False
+                if self._adapter is not None or not self._paused:
+                    return True  # A delayed final from the preceding session.
+            timer, self._pause_finalize_timer = self._pause_finalize_timer, None
+            if timer is not None:
+                timer.cancel()
             pause_started_at = self._pause_started_at
             self._pause_started_at = None
             self._last_partial_text = ""
@@ -546,10 +569,11 @@ class QwenSpeechRecognizer(SpeechRecognizer):
         with self._lock:
             self._active_transcription_item_ids.add(str(item_id))
 
-    def _mark_transcription_item_done(self, item_id: Optional[Any]) -> None:
+    def _mark_transcription_item_done(self, item_id: Optional[Any], adapter=None) -> None:
         if item_id:
             with self._lock:
-                self._active_transcription_item_ids.discard(str(item_id))
+                if adapter is None or self._adapter is adapter:
+                    self._active_transcription_item_ids.discard(str(item_id))
 
     def _apply_transcription_context_update(
         self,
@@ -586,31 +610,49 @@ class QwenSpeechRecognizer(SpeechRecognizer):
 
         self._apply_transcription_context_update(conversation, corpus_text)
 
-    def _finish_conversation(self, conversation: OmniRealtimeConversation) -> None:
-        conversation.end_session()
+    @staticmethod
+    def _close_conversation(conversation: OmniRealtimeConversation) -> None:
+        with suppress(Exception):
+            conversation.close()
+        thread = getattr(conversation, "thread", None)
+        if isinstance(thread, threading.Thread) and thread is not threading.current_thread() and thread.is_alive():
+            thread.join(timeout=2.0)
 
-    def _teardown_conversation(self, *, close: bool) -> Optional[OmniRealtimeConversation]:
-        # 先停止心跳
-        self._stop_keepalive()
-        
+    def _pop_closing_locked(self, adapter):
+        closing = self._closing_conversations.pop(adapter, None)
+        if closing is None:
+            return None
+        conversation, timer, finished = closing
+        timer.cancel()
+        adapter.detach()
+        finished.set()
+        return conversation
+
+    def _expire_conversation(self, adapter):
+        with self._lock:
+            conversation = self._pop_closing_locked(adapter)
+        if conversation is not None:
+            self._close_conversation(conversation)
+
+    def _teardown_conversation(self, *, commit=False, expected=None) -> None:
         with self._lock:
             conversation = self._conversation
-            if conversation is None:
-                return None
-            adapter = self._adapter
-            if adapter is not None:
-                adapter.detach()
+            if conversation is None or (expected is not None and conversation is not expected):
+                return
+            self._signal_keepalive_locked()
+            if self._adapter is not None:
+                self._adapter.detach()
             self._conversation = None
             self._adapter = None
             self._paused = False
             self._input_speech_active = False
             self._active_transcription_item_ids.clear()
             self._pending_transcription_corpus_text = None
-        if close:
+        if commit:
             with suppress(Exception):
-                conversation.close()
-            return None
-        return conversation
+                conversation.commit()
+        self._close_conversation(conversation)
+        self._stop_keepalive(conversation)
 
     def _update_metrics(self, conversation: Optional[OmniRealtimeConversation]) -> None:
         conv = conversation or self._conversation
@@ -640,21 +682,24 @@ class QwenSpeechRecognizer(SpeechRecognizer):
     def _handle_session_finished(self, adapter: _QwenOmniCallbackAdapter) -> None:
         conversation: Optional[OmniRealtimeConversation] = None
         with self._lock:
-            conversation = self._closing_conversations.pop(adapter, None)
+            conversation = self._pop_closing_locked(adapter)
             if conversation is None and self._adapter is adapter:
                 conversation = self._conversation
         if conversation is not None:
-            with suppress(Exception):
-                conversation.close()
+            self._close_conversation(conversation)
 
     def _notify_closed(self, adapter: Optional[_QwenOmniCallbackAdapter] = None) -> bool:
         with self._lock:
             if adapter is not None and adapter in self._closing_conversations:
-                self._closing_conversations.pop(adapter, None)
+                self._pop_closing_locked(adapter)
                 return False
             if adapter is not None and self._adapter is not adapter:
                 return False
             self._connection_closed = True  # 标记连接已关闭
+            # SDK callbacks run on the WebSocket thread. Signal only.
+            self._signal_keepalive_locked()
+            if self._adapter is not None:
+                self._adapter.detach()
             self._conversation = None
             self._adapter = None
             # 注意：不要重置 _paused，因为可能需要保持暂停状态
@@ -669,7 +714,7 @@ class QwenSpeechRecognizer(SpeechRecognizer):
         print("[WebSocket] Starting reconnection...")
         
         # 清理旧连接
-        self._teardown_conversation(close=True)
+        self._teardown_conversation()
         
         with self._lock:
             if not self._should_run:
@@ -686,9 +731,6 @@ class QwenSpeechRecognizer(SpeechRecognizer):
             self._active_transcription_item_ids.clear()
             self._pending_transcription_corpus_text = None
 
-        conversation = self._conversation
-        assert conversation is not None
-        
         try:
             refresh_system_proxy_env()
             conversation.connect()
@@ -696,64 +738,62 @@ class QwenSpeechRecognizer(SpeechRecognizer):
             update_kwargs = self._build_update_session_kwargs(corpus_text)
             conversation.update_session(**update_kwargs)
             with self._lock:
+                if self._conversation is not conversation:
+                    raise RuntimeError("Qwen session closed during connection setup")
                 self._applied_transcription_corpus_text = corpus_text
             
             # 重新启动心跳线程
-            self._start_keepalive()
+            self._start_keepalive(conversation)
             print("[WebSocket] Reconnection successful!")
         except Exception as e:
             print(f"[WebSocket] Reconnection failed: {e}")
-            self._teardown_conversation(close=True)
+            self._teardown_conversation(expected=conversation)
             raise
 
-    def _start_keepalive(self) -> None:
-        """启动心跳线程以保持WebSocket连接活跃"""
+    def _start_keepalive(self, conversation) -> None:
         with self._lock:
-            if self._keepalive_thread is not None:
-                return  # 已经运行
-            self._keepalive_stop_event.clear()
-            self._keepalive_thread = threading.Thread(
-                target=self._keepalive_worker,
-                daemon=True,
-                name="QwenKeepalive"
-            )
-            self._keepalive_thread.start()
-
-    def _stop_keepalive(self) -> None:
-        """停止心跳线程"""
-        with self._lock:
-            if self._keepalive_thread is None:
+            if self._conversation is not conversation or not self._should_run:
                 return
+            if self._keepalive_thread is not None and self._keepalive_thread.is_alive():
+                return
+            stop = threading.Event()
+            thread = threading.Thread(
+                target=self._keepalive_worker, args=(conversation, stop),
+                daemon=True, name="QwenKeepalive",
+            )
+            self._keepalive_stop_event = stop
+            self._keepalive_conversation = conversation
+            self._keepalive_thread = thread
+            thread.start()
+
+    def _signal_keepalive_locked(self) -> None:
+        if self._keepalive_stop_event is not None:
             self._keepalive_stop_event.set()
+
+    def _stop_keepalive(self, conversation=None) -> None:
+        with self._lock:
             thread = self._keepalive_thread
-            self._keepalive_thread = None
-        
-        if thread is not None and thread.is_alive():
+            if thread is None or (conversation is not None and self._keepalive_conversation is not conversation):
+                return
+            self._signal_keepalive_locked()
             if thread is threading.current_thread():
                 return
+        if thread.is_alive():
             thread.join(timeout=2.0)
+        with self._lock:
+            if self._keepalive_thread is thread and not thread.is_alive():
+                self._keepalive_thread = None
+                self._keepalive_stop_event = None
+                self._keepalive_conversation = None
 
-    def _keepalive_worker(self) -> None:
-        """心跳工作线程：定期发送极短的静音音频以保持连接活跃"""
-        while not self._keepalive_stop_event.wait(timeout=self._keepalive_interval):
-            try:
-                with self._lock:
-                    conversation = self._conversation
-                    paused = self._paused
-                
-                # 只在会话存在且处于暂停状态时发送心跳
-                # 如果正在活跃发送音频，不需要额外的心跳
-                if conversation is not None and paused:
-                    # 发送一个极短的静音音频帧作为心跳
-                    # 使用100ms的静音（远小于VAD检测时长）
-                    sample_rate = self._sample_rate or 16000
-                    keepalive_frames = int(sample_rate * 0.1)  # 100ms
-                    silence_data = b'\x00' * (keepalive_frames * 2)  # 16-bit PCM
-                    audio_b64 = base64.b64encode(silence_data).decode("ascii")
-                    
-                    with suppress(Exception):
-                        conversation.append_audio(audio_b64)
-                        # print("[Keepalive] Sent heartbeat audio frame.")
-            except Exception:
-                # 忽略心跳过程中的错误，继续下一次心跳
-                pass
+    def _keepalive_worker(self, conversation, stop: threading.Event) -> None:
+        frames = int((self._sample_rate or 16000) * 0.1)
+        silence = base64.b64encode(b'\x00' * (frames * 2)).decode("ascii")
+        while not stop.wait(self._keepalive_interval):
+            with self._lock:
+                if self._conversation is not conversation or stop.is_set():
+                    return
+                paused = self._paused
+            if paused:
+                with suppress(Exception):
+                    conversation.append_audio(silence)

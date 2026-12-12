@@ -57,23 +57,22 @@ def _quit_now_into(loop) -> None:
             _snip_manager.close_all()
         except Exception:
             pass
-    if _window is not None:
-        try:
-            _window.release_web_view()
-        except Exception:
-            pass
-    # 页面的 deleteLater 先处理掉，再删 profile
-    QTimer.singleShot(100, release_persistent_profile)
-    QTimer.singleShot(100 + _STORAGE_FLUSH_WAIT_MS, loop.quit)
+    def release_profile():
+        release_persistent_profile()
+        QTimer.singleShot(_STORAGE_FLUSH_WAIT_MS, loop.quit)
+
+    if _window is not None and _window.view is not None:
+        # Let the destroyed signal unwind so the view's child pages are gone.
+        _window.view.destroyed.connect(lambda: QTimer.singleShot(0, release_profile))
+        _window.release_web_view()
+    else:
+        release_profile()
 
 
 def _show_now() -> None:
     if _window is None:
         return
-    if _window.isMinimized():
-        _window.showNormal()
-    else:
-        _window.show()
+    _window.restore_from_tray()
     _window.raise_()
     _window.activateWindow()
     # Windows 不让后台进程随便抢前台；第二个实例已调用 AllowSetForegroundWindow，这里再补一下
@@ -142,6 +141,10 @@ def run_qt_app(
     global _app, _window, _bridge, _snip_manager
 
     os.environ.setdefault("QT_ENABLE_HIGHDPI_SCALING", "1")
+    if os.environ.get("GANLAN_DISABLE_GPU") == "1":
+        flags = os.environ.get("QTWEBENGINE_CHROMIUM_FLAGS", "")
+        if "--disable-gpu" not in flags.split():
+            os.environ["QTWEBENGINE_CHROMIUM_FLAGS"] = f"{flags} --disable-gpu".strip()
 
     _app = QApplication.instance() or QApplication(sys.argv)
     # 这两个名字决定 QtWebEngine 的存储目录：%APPDATA%\GanlanTranslate\甘岚翻译\QtWebEngine\<profile>

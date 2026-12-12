@@ -68,6 +68,40 @@ def test_input_devices_endpoint_offers_recording_ids(monkeypatch, mic_config):
     assert data['follows_default'] is True
 
 
+def test_concurrent_device_enumeration_reuses_snapshot_and_current_selection(monkeypatch, mic_config):
+    from concurrent.futures import ThreadPoolExecutor
+    from ui import app as web
+
+    started, release = Event(), Event()
+    devices = fake_devices([TX, PICO], TX)
+    enumerate_devices = devices.list_inputs
+
+    def slow_devices():
+        started.set()
+        assert release.wait(4)
+        return enumerate_devices()
+
+    devices.list_inputs = Mock(side_effect=slow_devices)
+    monkeypatch.setattr(audio_devices_module, 'audio_devices', devices)
+    monkeypatch.setattr(web, '_input_devices_probe', web._ProbeSnapshot(1))
+    request = lambda: web.app.test_client().get('/api/audio/input-devices')
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        leader = pool.submit(request)
+        try:
+            assert started.wait(2)
+            follower = pool.submit(request).result(2)
+            assert follower.status_code == 202 and follower.json['pending']
+        finally:
+            release.set()
+        first = leader.result(2)
+        assert first.status_code == 200
+        config.MIC_DEVICE_ID = PREFIX + PICO.id
+        latest = request().json
+        assert latest['selected_id'] == config.MIC_DEVICE_ID
+        assert latest['devices'] == first.json['devices']
+        devices.list_inputs.assert_called_once()
+
+
 def test_same_name_devices_get_different_suffixes(monkeypatch, mic_config):
     from ui import app as ui_app
 

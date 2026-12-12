@@ -7,9 +7,13 @@ suitable for reuse outside of the original host application.
 """
 from __future__ import annotations
 
+import asyncio
 import hashlib
+import inspect
 import logging
 import time
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack
 from typing import Optional
 
 from ._config import TranslationConfig
@@ -41,6 +45,11 @@ TRANSLATOR_CONTEXT_ATTRS = (
     "translator",
     "secondary_translator",
     "backwards_translator",
+)
+TRANSLATION_API_ATTRS = (
+    "translation_api",
+    "secondary_translation_api",
+    "backwards_translation_api",
 )
 
 
@@ -295,9 +304,7 @@ def ensure_secondary_translator(
     ``secondary_target_language``, etc. attributes.
     """
     if not target_language:
-        state.secondary_translation_api = None
-        state.secondary_translator = None
-        state.secondary_target_language = None
+        _replace_secondary_translator(state, None, None, None)
         return False
 
     if (
@@ -306,9 +313,6 @@ def ensure_secondary_translator(
     ):
         return True
 
-    state.secondary_translation_api = None
-    state.secondary_translator = None
-
     if cfg is None:
         cfg = getattr(state, "_translation_config", None)
     if cfg is None:
@@ -316,10 +320,10 @@ def ensure_secondary_translator(
 
     api_class = _get_api_class(cfg.translation_api_type)
     tm = get_terminology_manager()
-    state.secondary_translation_api, state.secondary_translator = _build_context_translator(
+    api, translator = _build_context_translator(
         api_class, target_language, cfg, tm, shared_api=_shared_local_api(state),
     )
-    state.secondary_target_language = target_language
+    _replace_secondary_translator(state, api, translator, target_language)
     logger.info("Secondary translator created: %s", target_language)
     return True
 
@@ -333,6 +337,47 @@ def close_local_translation(state) -> None:
     api = _shared_local_api(state)
     if api is not None:
         api.close()
+
+
+def _close_translation_apis(*apis) -> None:
+    for api in {id(api): api for api in apis if api is not None}.values():
+        close = getattr(api, "close_sync", None)
+        if not callable(close):
+            close = getattr(api, "close", None)
+        if not callable(close) or inspect.iscoroutinefunction(close):
+            continue
+        try:
+            # Google Web's synchronous close drives the loop used for its HTTP client.
+            if isinstance(api, GoogleWebAPI):
+                try:
+                    asyncio.get_running_loop()
+                except RuntimeError:
+                    close()
+                else:
+                    with ThreadPoolExecutor(max_workers=1) as executor:
+                        executor.submit(close).result()
+            else:
+                close()
+        except Exception as exc:
+            logger.warning("Failed to close %s (%s)", type(api).__name__, type(exc).__name__)
+
+
+def close_translation_apis(state) -> None:
+    """Close the current backend instances, including any shared API, once."""
+    _close_translation_apis(*(getattr(state, attr, None) for attr in TRANSLATION_API_ATTRS))
+
+
+def _replace_secondary_translator(state, api, translator, target_language) -> None:
+    previous = getattr(state, "secondary_translation_api", None)
+    state.secondary_translation_api = api
+    state.secondary_translator = translator
+    state.secondary_target_language = target_language
+    if (
+        previous is not api
+        and previous is not getattr(state, "translation_api", None)
+        and previous is not getattr(state, "backwards_translation_api", None)
+    ):
+        _close_translation_apis(previous)
 
 
 def reinitialize_translator(state, cfg: TranslationConfig) -> None:
@@ -349,33 +394,42 @@ def reinitialize_translator(state, cfg: TranslationConfig) -> None:
 
     if cfg.translation_api_type != "local_llm" and _shared_local_api(state) is not None:
         # Retire the offline backend even if cloud credentials are missing.
-        close_local_translation(state)
+        close_translation_apis(state)
         for attr in TRANSLATOR_CONTEXT_ATTRS:
             setattr(state, attr, None)
         state.translation_api = state.secondary_translation_api = state.backwards_translation_api = None
         state._primary_translation_config_signature = None
 
-    primary_api, primary = _build_context_translator(
-        api_class, cfg.target_language, cfg, tm,
-    )
-
-    shared_api = primary_api if isinstance(primary_api, LocalLLMAPI) else None
-    secondary_api = secondary = None
     secondary_target = _normalize_optional_language_code(cfg.secondary_target_language)
-    if secondary_target:
-        secondary_api, secondary = _build_context_translator(
-            api_class, secondary_target, cfg, tm, shared_api=shared_api,
+    with ExitStack() as cleanup:
+        primary_api, primary = _build_context_translator(
+            api_class, cfg.target_language, cfg, tm,
         )
+        cleanup.callback(_close_translation_apis, primary_api)
 
-    backwards_api = shared_api or _build_api(GoogleDictionaryAPI, cfg)
-    backwards = ContextAwareTranslator(
-        translation_api=backwards_api,
-        max_context_size=6,
-        target_language="en",
-        context_aware=False,
-    )
+        shared_api = primary_api if isinstance(primary_api, LocalLLMAPI) else None
+        secondary_api = secondary = None
+        if secondary_target:
+            secondary_api, secondary = _build_context_translator(
+                api_class, secondary_target, cfg, tm, shared_api=shared_api,
+            )
+            if secondary_api is not shared_api:
+                cleanup.callback(_close_translation_apis, secondary_api)
 
-    close_local_translation(state)
+        backwards_api = shared_api
+        if backwards_api is None:
+            backwards_class = OpenRouterAPI if api_class is OpenRouterStreamingAPI else api_class
+            backwards_api = _build_api(backwards_class, cfg)
+            cleanup.callback(_close_translation_apis, backwards_api)
+        backwards = ContextAwareTranslator(
+            translation_api=backwards_api,
+            max_context_size=6,
+            target_language="en",
+            context_aware=False,
+        )
+        cleanup.pop_all()
+
+    old_apis = tuple(getattr(state, attr, None) for attr in TRANSLATION_API_ATTRS)
     state.translation_api, state.translator = primary_api, primary
     state.secondary_translation_api, state.secondary_translator = secondary_api, secondary
     state.backwards_translation_api, state.backwards_translator = backwards_api, backwards
@@ -399,6 +453,7 @@ def reinitialize_translator(state, cfg: TranslationConfig) -> None:
     state._last_dashscope_api_key_fingerprint = _secret_fingerprint(cfg.dashscope_api_key)
     state._last_use_international_endpoint = cfg.use_international_endpoint
     state._last_parallel_fastest_mode = cfg.llm_parallel_fastest_mode
+    _close_translation_apis(*old_apis)
 
 
 def update_secondary_translator(state, cfg: TranslationConfig) -> None:
@@ -410,18 +465,17 @@ def update_secondary_translator(state, cfg: TranslationConfig) -> None:
         return
 
     clear_translation_contexts(state, ("secondary_translator",))
-    state.secondary_translation_api = None
-    state.secondary_translator = None
+    secondary_api = secondary = None
 
     if new_secondary:
         api_class = _get_api_class(cfg.translation_api_type)
-        state.secondary_translation_api, state.secondary_translator = _build_context_translator(
+        secondary_api, secondary = _build_context_translator(
             api_class, new_secondary, cfg,
             get_terminology_manager() if cfg.translation_api_type == "local_llm" else None,
             shared_api=_shared_local_api(state),
         )
 
-    state.secondary_target_language = new_secondary
+    _replace_secondary_translator(state, secondary_api, secondary, new_secondary)
     state._translation_config = cfg
     logger.info("Secondary translator updated: %s -> %s", current_secondary, new_secondary)
 

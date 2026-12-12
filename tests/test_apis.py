@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from unittest.mock import MagicMock, patch
+import asyncio
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
@@ -76,12 +77,52 @@ class TestGoogleDictionaryAPI:
         mock_session_instance = MagicMock()
         mock_session_instance.get.return_value = mock_resp
         mock_session_instance.closed = False
+        mock_session_instance.close = AsyncMock()
         mock_session.return_value = mock_session_instance
 
         from streaming_translation.api.google_dictionary import GoogleDictionaryAPI
         api = GoogleDictionaryAPI(max_retries=0, proxy_url=None)
-        result = api.translate("Hello", target_language="es")
-        assert result == "Hola"
+        try:
+            assert api.translate("Hello", target_language="es") == "Hola"
+        finally:
+            api.close_sync()
+        mock_session_instance.close.assert_awaited_once()
+
+    @pytest.mark.parametrize(("timeout", "expected"), [(None, 8), (3.5, 3.5)])
+    def test_session_timeout(self, timeout, expected):
+        from streaming_translation.api.google_dictionary import GoogleDictionaryAPI
+
+        api = GoogleDictionaryAPI(proxy_url="", timeout=timeout)
+        assert api._session_timeout.total == expected
+
+    @pytest.mark.parametrize("cleanup", ["running_loop", "other_thread", "destructor"])
+    def test_close_closes_real_session(self, cleanup):
+        from streaming_translation.api.google_dictionary import GoogleDictionaryAPI
+
+        class OfflineDictionary(GoogleDictionaryAPI):
+            async def _translate_async(self, text, source_language, target_language):
+                await self._get_session()
+                return "Hola"
+
+        async def run():
+            api = OfflineDictionary(proxy_url="")
+            assert api.translate("Hello", target_language="es") == "Hola"
+            session = api._session
+            session_loop = api._loop
+            assert not session.closed
+            if cleanup == "destructor":
+                del api
+            else:
+                if cleanup == "other_thread":
+                    await asyncio.to_thread(api.close_sync)
+                else:
+                    api.close_sync()
+                assert api._session is api._loop is None
+                api.close_sync()
+            assert session.closed
+            assert session_loop.is_closed()
+
+        asyncio.run(run(), debug=True)
 
     def test_coerce_language_code(self):
         from streaming_translation.api.google_dictionary import GoogleDictionaryAPI

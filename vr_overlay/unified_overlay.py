@@ -71,7 +71,18 @@ class UnifiedOverlay:
         self._standing_from_raw = None
         self._head_at_anchor = None
         self._head_y_offset = 0.0
+        self._space_local = None
         self.cancel()
+
+    def reset_position(self):
+        self.hide_and_cancel()
+        self.reset_space()
+        self.settings_open = False
+        self.settings_menu = None
+        self.adjust_group = 0
+        self.set_collapsed(False)
+        # Submit a fresh transform even if the head has returned to the previous pose.
+        self.content._transform = None
 
     def hide(self):
         self.content.hide()
@@ -313,7 +324,7 @@ class UnifiedOverlay:
     def frame(self, *, capturing=False):
         if self.plane is None or capturing:
             self.hide()
-            return
+            return False
         pointer = self._pointer
         hover = pointer[2] if pointer else None
         # Raw uploads can flash, but transparent controls still need a readable hover state.
@@ -329,17 +340,18 @@ class UnifiedOverlay:
             make_image = lambda: render.render_unified(self._view, content_hover)
         if not self.content.show(self.plane, key, make_image):
             self.cursor.hide()
-            return
+            return False
         if self.alpha != self._shown_alpha:
             self.content.set_alpha(self.alpha)
             self._shown_alpha = self.alpha
         if pointer is None:
             self.cursor.hide()
-            return
+            return True
         transform = self.plane.transform.copy()
         transform[:3, 3] = self.plane.local_to_world(pointer[1]) + transform[:3, 2] * 0.0015
         size = self.anchor_plane.width * 0.039
         self.cursor.show(CapturePlane(transform, size, size), bool(hover), lambda: render.render_cursor_dot(bool(hover)))
+        return True
 
     def close(self):
         try:

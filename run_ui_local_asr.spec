@@ -5,6 +5,10 @@ PyInstaller configuration for the Local ASR build.
 
 block_cipher = None
 
+import os
+
+os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")
+
 from PyInstaller.utils.hooks import collect_data_files, collect_submodules
 import importlib.util
 

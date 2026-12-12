@@ -76,6 +76,129 @@ def soundcard_backend():
     return _backend
 
 
+_CAPTURE = 1
+_CONSOLE = 0
+_ACTIVE = 1
+_CLSCTX_ALL = 23
+_FRIENDLY_NAME = [[0xa45c254e, 0xdf1c, 0x4efd, [0x80, 0x20, 0x67, 0xd1, 0x46, 0xa8, 0x50, 0xe0]], 14]
+
+
+@contextmanager
+def _com_pointer(mf, interface):
+    pointer = mf._ffi.new(f'{interface} **')
+    try:
+        yield pointer
+    finally:
+        mf._com.release(pointer)
+
+
+@contextmanager
+def _endpoint_enumerator(mf):
+    with _com_pointer(mf, 'IMMDeviceEnumerator') as enumerator:
+        mf._com.check_error(mf._ole32.CoCreateInstance(
+            mf._guidof('{BCDE0395-E52F-467C-8E3D-C4579291692E}'), mf._ffi.NULL, _CLSCTX_ALL,
+            mf._guidof('{A95664D2-9614-4F35-A746-DE8DB63617E6}'),
+            mf._ffi.cast('void **', enumerator),
+        ))
+        yield enumerator[0]
+
+
+def _endpoint_id(mf, device):
+    pointer = mf._ffi.new('LPWSTR *')
+    try:
+        mf._com.check_error(device.lpVtbl.GetId(device, pointer))
+        return mf._ffi.string(pointer[0])
+    finally:
+        if pointer[0] != mf._ffi.NULL:
+            mf._ole32.CoTaskMemFree(pointer[0])
+
+
+def _friendly_name(mf, device):
+    with _com_pointer(mf, 'IPropertyStore') as store:
+        mf._com.check_error(device.lpVtbl.OpenPropertyStore(device, 0, store))
+        key = mf._ffi.new('PROPERTYKEY *', _FRIENDLY_NAME)
+        # The SoundCard PROPVARIANT declaration models only a pointer in the
+        # union. Reserve the native union's full size using its BLOB layout.
+        storage = mf._ffi.new('BLOB_PROPVARIANT *')
+        value = mf._ffi.cast('PROPVARIANT *', storage)
+        try:
+            mf._com.check_error(store[0].lpVtbl.GetValue(store[0], key, value))
+            if value[0].vt != 31 or value[0].data == mf._ffi.NULL:  # VT_LPWSTR
+                raise RuntimeError('WASAPI friendly name is not a string')
+            return mf._ffi.string(mf._ffi.cast('wchar_t *', value[0].data))
+        finally:
+            mf._ole32.PropVariantClear(value)
+
+
+class _Endpoint:
+    """A plain endpoint ID with lookups scoped to the caller's COM apartment."""
+
+    def __init__(self, mf, endpoint_id):
+        self._mf = mf
+        self.id = endpoint_id
+
+    @contextmanager
+    def _device(self):
+        mf = self._mf
+        with _endpoint_enumerator(mf) as enumerator, _com_pointer(mf, 'IMMDevice') as device:
+            endpoint_name = mf._ffi.new('wchar_t[]', self.id)
+            mf._com.check_error(enumerator.lpVtbl.GetDevice(enumerator, endpoint_name, device))
+            yield device[0]
+
+    @property
+    def name(self):
+        with self._device() as device:
+            return _friendly_name(self._mf, device)
+
+    @property
+    def channels(self):
+        return _query_microphone_mix_format(self).nChannels
+
+    def _audio_client(self):
+        mf = self._mf
+        client = mf._ffi.new('IAudioClient **')
+        try:
+            with self._device() as device:
+                mf._com.check_error(device.lpVtbl.Activate(
+                    device, mf._guidof('{1CB9AD4C-DBFA-4C32-B178-C2F568A703B2}'),
+                    _CLSCTX_ALL, mf._ffi.NULL, mf._ffi.cast('void **', client),
+                ))
+        except BaseException:
+            mf._com.release(client)
+            raise
+        return client
+
+
+class _NativeEndpoints:
+    def __init__(self):
+        soundcard_backend()  # Imports the CFFI declarations on a clean COM thread.
+        from soundcard import mediafoundation
+        self._mf = mediafoundation
+
+    def all_microphones(self, *, include_loopback=False):
+        mf = self._mf
+        endpoints = []
+        with _endpoint_enumerator(mf) as enumerator, _com_pointer(mf, 'IMMDeviceCollection') as collection:
+            mf._com.check_error(enumerator.lpVtbl.EnumAudioEndpoints(enumerator, _CAPTURE, _ACTIVE, collection))
+            count = mf._ffi.new('UINT *')
+            mf._com.check_error(collection[0].lpVtbl.GetCount(collection[0], count))
+            for index in range(count[0]):
+                try:
+                    with _com_pointer(mf, 'IMMDevice') as device:
+                        mf._com.check_error(collection[0].lpVtbl.Item(collection[0], index, device))
+                        endpoints.append(_Endpoint(mf, _endpoint_id(mf, device[0])))
+                except RuntimeError:
+                    # Endpoint unplugged during enumeration.
+                    continue
+        return endpoints
+
+    def default_microphone(self):
+        mf = self._mf
+        with _endpoint_enumerator(mf) as enumerator, _com_pointer(mf, 'IMMDevice') as device:
+            mf._com.check_error(enumerator.lpVtbl.GetDefaultAudioEndpoint(enumerator, _CAPTURE, _CONSOLE, device))
+            return _Endpoint(mf, _endpoint_id(mf, device[0]))
+
+
 class _WaveFormatEx(ctypes.Structure):
     """mmreg.h WAVEFORMATEX (packed, 18 bytes)."""
     _pack_ = 1
@@ -104,7 +227,7 @@ _STREAM_FLAGS = 0x00100000 | 0x80000000 | 0x08000000 | 0x00080000
 _STREAM_FLAG_LOOPBACK = 0x00020000
 
 
-def _float32_format(samplerate, channels):
+def _float32_format(samplerate, channels, channel_mask=0):
     fmt = _WaveFormatExtensible()
     fmt.Format.wFormatTag = _WAVE_FORMAT_EXTENSIBLE
     fmt.Format.nChannels = channels
@@ -114,7 +237,7 @@ def _float32_format(samplerate, channels):
     fmt.Format.wBitsPerSample = 32
     fmt.Format.cbSize = ctypes.sizeof(_WaveFormatExtensible) - ctypes.sizeof(_WaveFormatEx)
     fmt.wValidBitsPerSample = 32
-    fmt.dwChannelMask = _SPEAKER_MASKS.get(channels, 0)
+    fmt.dwChannelMask = channel_mask or _SPEAKER_MASKS.get(channels, 0)
     fmt.SubFormat[:] = _SUBTYPE_IEEE_FLOAT
     return fmt
 
@@ -127,7 +250,14 @@ def _get_mix_format(mf, client):
         if pp_format[0] == mf._ffi.NULL:
             raise RuntimeError('WASAPI returned an empty mix format')
         address = int(mf._ffi.cast('uintptr_t', pp_format[0]))
-        return _WaveFormatEx.from_buffer_copy(ctypes.string_at(address, ctypes.sizeof(_WaveFormatEx)))
+        header = _WaveFormatEx.from_buffer_copy(ctypes.string_at(address, ctypes.sizeof(_WaveFormatEx)))
+        channel_mask = 0
+        if header.wFormatTag == _WAVE_FORMAT_EXTENSIBLE and header.cbSize >= 22:
+            extended = _WaveFormatExtensible.from_buffer_copy(
+                ctypes.string_at(address, ctypes.sizeof(_WaveFormatExtensible)),
+            )
+            channel_mask = extended.dwChannelMask
+        return header, channel_mask
     finally:
         if pp_format[0] != mf._ffi.NULL:
             mf._ole32.CoTaskMemFree(pp_format[0])
@@ -138,7 +268,7 @@ def _query_microphone_mix_format(microphone):
 
     client = microphone._audio_client()
     try:
-        return _get_mix_format(mf, client)
+        return _get_mix_format(mf, client)[0]
     finally:
         mf._com.release(client)
 
@@ -161,7 +291,7 @@ def _microphone_format(microphone):
     return microphone.channels, 48000
 
 
-def _float32_recorder(mf, client, samplerate, channels, blocksize, isloopback):
+def _float32_recorder(mf, client, samplerate, channels, blocksize, isloopback, channel_mask):
     """A SoundCard _Recorder initialized with our own float32 format.
 
     Mirrors _AudioClient.__init__ of SoundCard 0.4.6 (pinned in
@@ -172,7 +302,7 @@ def _float32_recorder(mf, client, samplerate, channels, blocksize, isloopback):
     recorder.channelmap = list(range(channels))
     if blocksize is None:
         blocksize = recorder.deviceperiod[0] * samplerate
-    fmt = _float32_format(int(samplerate), channels)
+    fmt = _float32_format(int(samplerate), channels, channel_mask)
     flags = _STREAM_FLAGS | (_STREAM_FLAG_LOOPBACK if isloopback else 0)
     hr = client[0][0].lpVtbl.Initialize(
         client[0], mf._ole32.AUDCLNT_SHAREMODE_SHARED, flags,
@@ -199,17 +329,15 @@ def _open_recorder(microphone, samplerate, channels, blocksize):
     isloopback = bool(getattr(microphone, 'isloopback', False))
     client = microphone._audio_client()
     try:
-        fmt = _get_mix_format(mf, client)
-        if fmt.wFormatTag == _WAVE_FORMAT_EXTENSIBLE and fmt.cbSize == 22:
-            try:
-                return mf._Recorder(client, samplerate, channels, blocksize, isloopback)
-            except AssertionError:
-                pass  # Its assertions run before Initialize.
-        # Bypass SoundCard for 18-byte formats: its assertion also skips CoTaskMemFree.
-        print(f'[Audio] 麦克风「{microphone.name}」的系统格式 '
-              f'0x{fmt.wFormatTag:04X} / {fmt.nChannels}ch / '
-              f'{fmt.nSamplesPerSec}Hz / {fmt.wBitsPerSample}bit，改用 32 位浮点格式打开')
-        return _float32_recorder(mf, client, samplerate, channels, blocksize, isloopback)
+        fmt, channel_mask = _get_mix_format(mf, client)
+        if fmt.wFormatTag != _WAVE_FORMAT_EXTENSIBLE or fmt.cbSize != 22:
+            print(f'[Audio] 麦克风「{microphone.name}」的系统格式 '
+                  f'0x{fmt.wFormatTag:04X} / {fmt.nChannels}ch / '
+                  f'{fmt.nSamplesPerSec}Hz / {fmt.wBitsPerSample}bit，改用 32 位浮点格式打开')
+        return _float32_recorder(
+            mf, client, samplerate, channels, blocksize, isloopback,
+            channel_mask if fmt.nChannels == channels else 0,
+        )
     except BaseException:
         mf._com.release(client)
         raise
@@ -219,8 +347,26 @@ class WasapiStream:
     """Expose the PCM16 read/close interface consumed by audio_capture."""
 
     def __init__(self, microphone, rate, channels, blocksize):
-        self.context = _open_recorder(microphone, rate, channels, blocksize)
-        self.recorder = self.context.__enter__()
+        from soundcard import mediafoundation as mf
+
+        self._mf = mf
+        self.recorder = _open_recorder(microphone, rate, channels, blocksize)
+        recorder = self.recorder
+        recorder._ppCaptureClient = None
+        try:
+            recorder._ppCaptureClient = mf._ffi.new('IAudioCaptureClient **')
+            recorder._pending_chunk = np.zeros(0, dtype=np.float32)
+            recorder._is_first_frame = True
+            client = recorder._ptr[0]
+            iid = mf._guidof('{C8ADBD64-E71E-48A0-A4DE-185C395CD317}')
+            mf._com.check_error(client[0].lpVtbl.GetService(
+                client, iid, mf._ffi.cast('void **', recorder._ppCaptureClient),
+            ))
+            mf._com.check_error(client[0].lpVtbl.Start(client))
+        except BaseException:
+            self.recorder = None
+            self._release_clients(recorder)
+            raise
 
     def read(self, frames, exception_on_overflow=False):
         with warnings.catch_warnings():
@@ -233,9 +379,20 @@ class WasapiStream:
         self.close()
 
     def close(self):
-        if self.recorder is not None:
-            self.recorder = None
-            self.context.__exit__(None, None, None)
+        recorder, self.recorder = self.recorder, None
+        if recorder is not None:
+            try:
+                client = recorder._ptr[0]
+                self._mf._com.check_error(client[0].lpVtbl.Stop(client))
+            finally:
+                self._release_clients(recorder)
+
+    def _release_clients(self, recorder):
+        try:
+            if recorder._ppCaptureClient is not None:
+                self._mf._com.release(recorder._ppCaptureClient)
+        finally:
+            self._mf._com.release(recorder._ptr)
 
 
 class WasapiSession:
@@ -270,7 +427,7 @@ class WasapiAudioDevices:
     supports_hotplug = True
 
     def __init__(self, backend=None, apartment=com_apartment):
-        self.backend = backend or soundcard_backend
+        self.backend = backend or _NativeEndpoints
         self.apartment = apartment
         self.active_captures = 0
 
@@ -332,7 +489,7 @@ class WasapiAudioDevices:
         try:
             microphone = self._microphone(self.backend(), token, legacy_index)
             session = WasapiSession(microphone, apartment)
-        except Exception:
+        except BaseException:
             apartment.__exit__(None, None, None)
             raise
         self.active_captures += 1

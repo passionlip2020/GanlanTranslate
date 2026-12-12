@@ -1,5 +1,8 @@
 """VR 附属程序的打包入口（GanlanTranslateVR.exe）。开发时直接跑 vr_overlay/main.py 即可。"""
+import os
 import sys
+
+os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")
 
 
 def _self_check():

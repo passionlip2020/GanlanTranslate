@@ -3,6 +3,8 @@ import os
 from pathlib import Path
 import sys
 
+os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")
+
 from PyInstaller.utils.hooks import collect_all
 from PyInstaller.utils.hooks import collect_data_files
 from PyInstaller.utils.hooks import collect_submodules
@@ -127,7 +129,7 @@ vr_a = Analysis(
                    'numpy', 'PIL', 'onnxruntime', 'cv2', 'shapely', 'pyclipper'] + vr_ocr_imports,
     hookspath=[],
     hooksconfig={},
-    runtime_hooks=[],
+    runtime_hooks=['runtime_hook_std.py'],
     excludes=['PySide6', 'shiboken6', 'tkinter', 'webview'],
     noarchive=False,
     optimize=0,

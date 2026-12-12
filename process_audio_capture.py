@@ -37,6 +37,7 @@ class ProcessLoopbackCapture:
         self._resampler = None
         self._pcm_logged = False
         self._lock = threading.Lock()
+        self._tap_worker = None
 
     @property
     def active(self) -> bool:
@@ -51,58 +52,70 @@ class ProcessLoopbackCapture:
         return self._error
 
     def start(self, pid: int) -> None:
-        self.stop()
-        self.pid = int(pid)
-        self._error = None
-        self._status = "starting"
-        self._pcm_logged = False
+        with self._lock:
+            self._stop_locked()
+            self.pid = int(pid)
+            self._error = None
+            self._status = "starting"
+            self._pcm_logged = False
 
-        try:
-            from proctap import ProcessAudioCapture
-        except ImportError as exc:
-            self._status = "error"
-            self._error = f"未安装 proc-tap: {exc}"
-            raise RuntimeError(self._error) from exc
+            try:
+                from proctap import ProcessAudioCapture
+                from audio_resampler import AudioResampler
 
-        from audio_resampler import AudioResampler
+                if self.target_sample_rate != _PROCTAP_RATE:
+                    self._resampler = AudioResampler(
+                        _PROCTAP_RATE, self.target_sample_rate, channels=1,
+                    )
+                self._tap = ProcessAudioCapture(pid=self.pid, on_data=self._on_data)
+                self._tap.start()
+            except Exception as exc:
+                try:
+                    self._stop_locked()
+                except Exception:
+                    logger.exception("[Others/Capture] ProcTap 启动失败后的清理未完成")
+                self._status = "error"
+                self._error = str(exc)
+                raise RuntimeError(f"ProcTap 启动失败: {exc}") from exc
 
-        if self.target_sample_rate != _PROCTAP_RATE:
-            self._resampler = AudioResampler(
-                _PROCTAP_RATE, self.target_sample_rate, channels=1
-            )
-        else:
-            self._resampler = None
-
-        try:
-            self._tap = ProcessAudioCapture(pid=self.pid, on_data=self._on_data)
-            self._tap.start()
-        except Exception as exc:
-            self._tap = None
-            self._resampler = None
-            self._status = "error"
-            self._error = str(exc)
-            raise RuntimeError(f"ProcTap 启动失败: {exc}") from exc
-
-        self._active = True
-        self._status = "capturing"
-        print(f"[Others/Capture] 已开始采集 PID={self.pid} (ProcTap)")
-        logger.info("[Others/Capture] 已开始采集 PID=%s (ProcTap)", self.pid)
+            self._active = True
+            self._status = "capturing"
+            print(f"[Others/Capture] 已开始采集 PID={self.pid} (ProcTap)")
+            logger.info("[Others/Capture] 已开始采集 PID=%s (ProcTap)", self.pid)
 
     def stop(self) -> None:
         with self._lock:
-            tap = self._tap
-            self._tap = None
-            self._active = False
-            self._status = "stopped"
-            self._resampler = None
+            self._stop_locked()
 
+    def _stop_locked(self) -> None:
+        self._active = False
+        tap = self._tap
         if tap is not None:
+            # ProcTap can discard its thread reference after a timed join, or
+            # leave an unstarted thread behind if Thread.start() raised.
+            worker = getattr(tap, "_thread", None)
+            if isinstance(worker, threading.Thread):
+                if worker.ident is None and not worker.is_alive():
+                    tap._thread = None
+                else:
+                    self._tap_worker = worker
             try:
-                tap.stop()
+                try:
+                    tap.stop()
+                finally:
+                    if self._tap_worker is not None:
+                        self._tap_worker.join(timeout=2.0)
+                        if self._tap_worker.is_alive():
+                            raise RuntimeError("ProcTap 采集线程仍在退出")
+                        self._tap_worker = None
             except Exception as exc:
-                logger.debug("[Others/Capture] ProcTap stop: %s", exc)
-
-        while not self._queue.empty():
+                self._status = "error"
+                self._error = str(exc)
+                raise
+            self._tap = None
+        self._status = "stopped"
+        self._resampler = None
+        while True:
             try:
                 self._queue.get_nowait()
             except queue.Empty:

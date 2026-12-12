@@ -5,9 +5,12 @@
 
 from __future__ import annotations
 
+from contextlib import contextmanager, nullcontext
 import json
 import math
 import os
+from pathlib import Path
+from tempfile import NamedTemporaryFile
 import threading
 
 from resource_path import get_writable_user_file
@@ -114,50 +117,147 @@ ANGLE_KEYS = WRIST_ANGLE_KEYS + SPACE_ANGLE_KEYS
 POSE_KEYS = ('wrist_width', 'wrist_along', 'wrist_out', 'wrist_up',
              'wrist_offset_x', 'wrist_offset_y', 'wrist_offset_z') + WRIST_ANGLE_KEYS
 SPACE_POSE_KEYS = ('space_width', 'space_x', 'space_y', 'space_z') + SPACE_ANGLE_KEYS
+OVERLAY_RESET_VERSION = 'overlay_reset_version'
+APPLIED_RESET_VERSION = 'applied_reset_version'
+OVERLAY_RESET_VALUES = {
+    **{key: DEFAULTS[key] for key in POSE_KEYS + SPACE_POSE_KEYS},
+    'mount': 'space',
+    'space_locked': False,
+    'space_follow_head_y': False,
+    'overlay_visible': True,
+}
+
+
+def reset_version(value):
+    return value if type(value) is int and value > 0 else 0
+
+
+@contextmanager
+def _settings_lock(path):
+    # The sidecar stays in place when the JSON is replaced.
+    with path.with_suffix(path.suffix + '.lock').open('a+b') as lock:
+        if os.name == 'nt':
+            import msvcrt
+
+            msvcrt.locking(lock.fileno(), msvcrt.LK_LOCK, 1)
+            try:
+                yield
+            finally:
+                msvcrt.locking(lock.fileno(), msvcrt.LK_UNLCK, 1)
+        else:
+            import fcntl
+
+            fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
+            yield
+
+
+def _read_json(path):
+    try:
+        with path.open(encoding='utf-8') as file:
+            raw = json.load(file)
+    except FileNotFoundError:
+        return {}
+    if not isinstance(raw, dict):
+        raise ValueError('VR settings must be a JSON object')
+    return raw
+
+
+def _replace_json(path, data):
+    staging = NamedTemporaryFile(mode='w', encoding='utf-8', dir=path.parent,
+                                 prefix=path.name + '.', suffix='.tmp', delete=False)
+    temporary = Path(staging.name)
+    try:
+        with staging as file:
+            json.dump(data, file, ensure_ascii=False, indent=2)
+            file.flush()
+            os.fsync(file.fileno())
+        os.replace(temporary, path)
+    finally:
+        temporary.unlink(missing_ok=True)
+
+
+def _load_json(path):
+    if path is None or not path.exists():
+        return {}
+    with _settings_lock(path):
+        return _read_json(path)
+
+
+def read_overlay_reset_version():
+    try:
+        return reset_version(_load_json(Path(SETTINGS_PATH)).get(OVERLAY_RESET_VERSION))
+    except (OSError, ValueError):
+        return 0
 
 
 class Settings:
-    def __init__(self, path: str | None = SETTINGS_PATH):
-        self.path = path
+    def __init__(self, path: str | Path | None = SETTINGS_PATH):
+        self.path = Path(path).resolve() if path is not None else None
         self._lock = threading.RLock()
         self.data = dict(DEFAULTS)
+        self.overlay_reset_version = 0
+        self.applied_reset_version = 0
         self.version = 0
         self.load()
 
     def load(self) -> None:
         if self.path is None:
             return
-        try:
-            with open(self.path, encoding='utf-8') as f:
-                raw = json.load(f)
-        except Exception:
-            return
-        if isinstance(raw, dict):
-            if 'left_wrist' in raw or 'right_wrist' in raw:
-                legacy = {side: raw.get(side, default) for side, default in
-                          zip(MOUNTS[:2], ('others', 'self'))}
-                sides = [side for side, content in legacy.items() if content in ('others', 'self', 'screen')]
-                if 'mount' not in raw and sides:
-                    self.data['mount'] = sides[0]
-                if 'overlay_visible' not in raw:
-                    self.data['overlay_visible'] = bool(sides)
-            for key, default in DEFAULTS.items():
-                if key in raw:
-                    self.data[key] = self._clean(key, raw[key], default)
+        with self._lock:
+            try:
+                self._update_from_raw(_load_json(self.path))
+            except (OSError, ValueError):
+                pass
 
-    def save(self) -> None:
-        if self.path is None:
-            return
+    def _update_from_raw(self, raw):
+        data = dict(DEFAULTS)
+        if 'left_wrist' in raw or 'right_wrist' in raw:
+            sides = [side for side, default in zip(MOUNTS[:2], ('others', 'self'))
+                     if raw.get(side, default) in ('others', 'self', 'screen')]
+            if sides:
+                data['mount'] = sides[0]
+            data['overlay_visible'] = bool(sides)
+        data.update({key: self._clean(key, raw[key], default)
+                     for key, default in DEFAULTS.items() if key in raw})
+        generation = reset_version(raw.get(OVERLAY_RESET_VERSION))
+        if self.data != data or self.overlay_reset_version != generation:
+            self.version += 1
+        self.data = data
+        self.overlay_reset_version = generation
+        self.applied_reset_version = min(generation, reset_version(raw.get(APPLIED_RESET_VERSION)))
+
+    def _commit(self, changes, *, expected_reset_version=None):
+        with self._lock:
+            path = self.path
+            if path is not None:
+                path.parent.mkdir(parents=True, exist_ok=True)
+            with _settings_lock(path) if path is not None else nullcontext():
+                raw = _read_json(path) if path is not None else {
+                    **self.data, OVERLAY_RESET_VERSION: self.overlay_reset_version,
+                    APPLIED_RESET_VERSION: self.applied_reset_version,
+                }
+                self._update_from_raw(raw)
+                if expected_reset_version is not None and self.overlay_reset_version != expected_reset_version:
+                    return False
+                updated = dict(raw, **changes(self))
+                if path is not None and updated != raw:
+                    _replace_json(path, updated)
+                self._update_from_raw(updated)
+                return True
+
+    def reset_overlay_position(self) -> int:
+        """Commit the reset, raising on a storage failure so the caller can report it."""
+        with self._lock:
+            self._commit(lambda settings: {
+                **OVERLAY_RESET_VALUES, OVERLAY_RESET_VERSION: settings.overlay_reset_version + 1,
+            })
+            return self.overlay_reset_version
+
+    def mark_reset_applied(self, version) -> bool:
         try:
-            with self._lock:
-                path = os.path.abspath(self.path)
-                os.makedirs(os.path.dirname(path), exist_ok=True)
-                temporary = path + '.tmp'
-                with open(temporary, 'w', encoding='utf-8') as f:
-                    json.dump(self.data, f, ensure_ascii=False, indent=2)
-                os.replace(temporary, path)
-        except Exception as exc:
-            print(f'[VR] 保存设置失败: {exc}')
+            return self._commit(lambda _: {APPLIED_RESET_VERSION: version}, expected_reset_version=version)
+        except (OSError, ValueError):
+            return False
 
     @staticmethod
     def _clean(key, value, default):
@@ -193,17 +293,24 @@ class Settings:
     def set(self, key, value) -> None:
         self.set_many({key: value})
 
-    def set_many(self, changes) -> None:
-        with self._lock:
-            cleaned = {key: self._clean(key, value, DEFAULTS[key]) for key, value in changes.items()}
-            if all(self.data.get(key) == value for key, value in cleaned.items()):
-                return
-            self.data.update(cleaned)
-            self.version += 1
-            self.save()
+    def set_many(self, changes, *, expected_reset_version=None) -> bool:
+        def clean(settings):
+            return {key: settings._clean(key, value, DEFAULTS[key]) for key, value in changes.items()
+                    if settings.get(key) != value}
+
+        return self._save_changes(clean, expected_reset_version=expected_reset_version)
+
+    def _save_changes(self, changes, *, expected_reset_version=None):
+        try:
+            return self._commit(changes, expected_reset_version=expected_reset_version)
+        except (OSError, ValueError) as exc:
+            print(f'[VR] 保存设置失败: {exc}')
+            return False
 
     def adjust(self, key, delta) -> None:
-        self.set(key, float(self.get(key)) + float(delta))
+        self._save_changes(lambda settings: {
+            key: settings._clean(key, float(settings.get(key)) + float(delta), DEFAULTS[key]),
+        })
 
     def reset_wrist_pose(self) -> None:
         self.set_many({key: DEFAULTS[key] for key in POSE_KEYS})

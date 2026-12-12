@@ -5,7 +5,7 @@ from __future__ import annotations
 import base64
 from concurrent.futures import Future, ThreadPoolExecutor
 import ctypes
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from io import BytesIO
 import logging
 import math
@@ -16,7 +16,7 @@ import numpy as np
 import openvr
 from PIL import Image
 
-from . import render
+from . import render, spatial_reading
 from .local_ocr import LocalOcrEngine, OcrBox, merge_boxes, translation_batch
 from .settings import LIMITS
 from .spatial_capture import CapturePlane, CapturedRegion, estimate_depth_plane, polygon_area, ray_hit, to_hmd34
@@ -71,20 +71,6 @@ def _slerp_delta(axis, angle, weight):
     return np.array(((1 - 2 * (y*y + z*z), 2 * (x*y - w*z), 2 * (x*z + w*y)),
                      (2 * (x*y + w*z), 1 - 2 * (x*x + z*z), 2 * (y*z - w*x)),
                      (2 * (x*z - w*y), 2 * (y*z + w*x), 1 - 2 * (x*x + y*y))))
-
-
-def _contains_uv(quad, uv):
-    x, y = uv
-    inside = False
-    x0, y0 = quad[-1]
-    for x1, y1 in quad:
-        if (min(x0, x1) <= x <= max(x0, x1) and min(y0, y1) <= y <= max(y0, y1)
-                and abs((x1 - x0) * (y - y0) - (y1 - y0) * (x - x0)) < 1e-10):
-            return True
-        if (y0 > y) != (y1 > y) and x < x0 + (y - y0) * (x1 - x0) / (y1 - y0):
-            inside = not inside
-        x0, y0 = x1, y1
-    return inside
 
 
 def _world_holds(unified, keyboard):
@@ -246,6 +232,7 @@ class SpatialResult:
     wrist_local: np.ndarray | None = None
     slot: int | None = None
     timing: ResultTiming | None = None
+    boxed_count: int | None = None
 
 
 @dataclass(frozen=True)
@@ -268,6 +255,45 @@ class ResultHit:
     plane: CapturePlane
     distance: float
     uv: np.ndarray
+    kind: str = "panel"
+
+
+@dataclass
+class ResultPress:
+    result: SpatialResult
+    started: float
+    consumed: bool = False
+
+
+@dataclass
+class ReaderState:
+    result: SpatialResult
+    pages: tuple = ()
+    page: int = 0
+    original: bool = False
+    language: str = ""
+    armed: set = field(default_factory=set)
+    cooldown_until: float = 0.
+
+    def paginate(self, language):
+        current = self.pages[self.page] if self.pages else ()
+        anchor = current[0].block if current else None
+        self.pages = render.layout_spatial_reader(self.result.blocks, self.result.boxed_count, self.original, language)
+        self.page = next((i for i, page in enumerate(self.pages) if any(line.block == anchor for line in page)), 0)
+        self.language = language
+
+
+@dataclass
+class HoverState:
+    stable: tuple | None = None
+    candidate: tuple | None = None
+    since: float = 0.
+    enter_since: float | None = None
+    shown: tuple | None = None
+    fade_since: float | None = None
+    transform: np.ndarray | None = None
+    offset: float = 0.
+    conflict_since: float | None = None
 
 
 class SpatialOverlayController:
@@ -286,7 +312,7 @@ class SpatialOverlayController:
         self.frame_surface = OverlaySurface(overlay, key_prefix + ".frame", 21, upload)
         self.result_surface = OverlaySurface(overlay, key_prefix + ".result", 20, upload)
         self.status_surface = OverlaySurface(overlay, key_prefix + ".status", 22, upload)
-        self.cursor_surface = OverlaySurface(overlay, key_prefix + ".cursor", 23, upload)
+        self.cursor_surface = OverlaySurface(overlay, key_prefix + ".cursor", 25, upload)
         self.tooltip_surface = OverlaySurface(overlay, key_prefix + ".tooltip", 24, upload)
         self.pinned_surfaces = tuple(OverlaySurface(overlay, f"{key_prefix}.pinned.{slot}", 19, upload)
                                      for slot in range(MAX_PINNED_RESULTS))
@@ -303,6 +329,11 @@ class SpatialOverlayController:
         self._hold_feedback_hand = None
         self._hover_block: int | None = None
         self._tooltip_key = self._tooltip_image = None
+        self._tooltip_alpha = 1.
+        self._hover = HoverState()
+        self._reader: ReaderState | None = None
+        self._geometry = {}
+        self._small = {}
         self._previous_time = None
         self._status, self._status_until = "", 0.0
         self._resize = self._dimensions = self._offset = None
@@ -372,7 +403,8 @@ class SpatialOverlayController:
 
     def step(self, sample, now, *, dashboard=False, unified=None, keyboard=None, screenshot_enabled=True):
         self._apply_enabled(screenshot_enabled and bool(self.settings.get("spatial_enabled")), now)
-        dt = 0 if self._previous_time is None else min(0.1, max(0, now - self._previous_time))
+        elapsed = 0 if self._previous_time is None else max(0, now - self._previous_time)
+        dt = min(0.1, elapsed)
         self._previous_time = now
         if dashboard or sample.head is None:
             self.gestures.reset()
@@ -422,7 +454,7 @@ class SpatialOverlayController:
         self._advance_capture(now)
         if self.enabled and not gesture.toggle_hand:
             self._display_frame(sample, gesture, dt)
-            self._display_result(sample, excluded, hits, dragging or self._drag is not None)
+            self._display_result(sample, excluded, hits, dragging or self._drag is not None, now, elapsed)
         self._display_status(sample, now, gesture)
         for side in HANDS:
             hand = sample.hand(side)
@@ -456,8 +488,7 @@ class SpatialOverlayController:
         self._follow_active = False
         self._frame_feedback_hand = None
         self._hold_feedback_hand = None
-        self._hover_block = None
-        self.tooltip_surface.hide()
+        self._reset_reading()
         self._save_dimensions()
         self._save_offset()
         self._drag = None
@@ -474,7 +505,7 @@ class SpatialOverlayController:
         self._pin_result()
         self._next_capture_id += 1
         self.result = None
-        self._hover_block = None
+        self._reset_reading()
         self._drag = None
         self._last_taps.clear()
         self._result_presses.clear()
@@ -681,7 +712,7 @@ class SpatialOverlayController:
 
     def _place_cloud(self, region, plane, scale, items):
         boxed, unboxed = [], []
-        for item in items[:512]:
+        for index, item in enumerate(items[:512]):
             if not isinstance(item, dict):
                 continue
             text, translated = item.get("text"), item.get("translation")
@@ -692,14 +723,14 @@ class SpatialOverlayController:
                 if (quad.shape == (4, 2) and np.isfinite(quad).all()
                         and (quad >= 0).all() and (quad <= np.asarray(region.image.size) + 1e-6).all()
                         and polygon_area(quad) > 0):
-                    boxed.append((OcrBox(tuple(map(tuple, quad)), text, 1.0), translated))
+                    boxed.append((index, OcrBox(tuple(map(tuple, quad)), text, 1.0), translated))
                     continue
             except (TypeError, ValueError, OverflowError):
                 pass
-            unboxed.append((text, translated))
-        plane = self._depth_plane(region, plane, [box for box, _ in boxed])
+            unboxed.append((index, text, translated))
+        plane = self._depth_plane(region, plane, [box for _, box, _ in boxed])
         placed = []
-        for box, translated in boxed:
+        for index, box, translated in boxed:
             try:
                 quad = region.quad_on_plane(box.quad, plane)
                 if np.isfinite(quad).all():
@@ -707,9 +738,9 @@ class SpatialOverlayController:
                     continue
             except ValueError:
                 pass
-            unboxed.append((box.text, translated))
+            unboxed.append((index, box.text, translated))
         real_count = len(placed)
-        placed.extend(self._stack_unboxed(placed, unboxed))
+        placed.extend(self._stack_unboxed(placed, [(text, tr) for _, text, tr in sorted(unboxed)]))
         return plane, placed, real_count, len(unboxed)
 
     @staticmethod
@@ -748,8 +779,9 @@ class SpatialOverlayController:
         if placed:
             self._log_job(job, "placed", boxed=boxed, unboxed=unboxed)
             timing = ResultTiming(job.triggered_at, job.translated_at, job.ocr_mode)
-            self.result = SpatialResult(job.capture_id, plane, tuple(placed), plane.transform.copy(), timing=timing)
-            self._hover_block = None
+            self._reset_reading()
+            self.result = SpatialResult(job.capture_id, plane, tuple(placed), plane.transform.copy(),
+                                        timing=timing, boxed_count=boxed)
             self._status = ""
         else:
             self._log_job(job, "empty")
@@ -841,7 +873,7 @@ class SpatialOverlayController:
                 result.transform = pose @ result.wrist_local
             scale = min(1.0, 0.25 / max(width, height))
             width, height = width * scale, height * scale
-        return CapturePlane(result.transform, width, height)
+        return CapturePlane(result.transform.copy(), width, height)
 
     def _ray_hit(self, plane, hand, *, front_only=False):
         return ray_hit(plane, hand, front_only=front_only,
@@ -859,6 +891,15 @@ class SpatialOverlayController:
 
     def _result_hits(self, sample, excluded, *, visible_only=True):
         hits = {}
+        if self._reader is not None and self.tooltip_surface.visible:
+            plane = self._reader_plane(sample.head)
+            for side in HANDS:
+                press = self._result_presses.get(side)
+                if side in excluded or (press and press.result is not self._reader.result):
+                    continue
+                hit = self._ray_hit(plane, sample.hand(side))
+                if hit is not None:
+                    hits[side] = ResultHit(self._reader.result, plane, *hit, kind="reader")
         for result, surface in self._result_entries():
             if not self._shows_result(result) or (visible_only and not surface.visible):
                 continue
@@ -867,7 +908,7 @@ class SpatialOverlayController:
                 if side in excluded:
                     continue
                 press = self._result_presses.get(side)
-                if press is not None and press[0] is not result:
+                if press is not None and press.result is not result:
                     continue
                 hit = self._ray_hit(plane, sample.hand(side), front_only=result.wrist is not None)
                 previous = hits.get(side)
@@ -876,6 +917,12 @@ class SpatialOverlayController:
         return hits
 
     def _remove_result(self, result):
+        self._geometry.pop(result, None)
+        self._small.pop(result, None)
+        if (self._reader and self._reader.result is result) or any(
+                target and target[0] is result for target in
+                (self._hover.stable, self._hover.candidate, self._hover.shown)):
+            self._reset_reading()
         if result is self.result:
             self.result = None
             self.result_surface.hide()
@@ -883,8 +930,8 @@ class SpatialOverlayController:
             self.pinned_results.remove(result)
             self.pinned_surfaces[result.slot].hide()
             result.slot = None
-        for side, (pressed, _) in tuple(self._result_presses.items()):
-            if pressed is result:
+        for side, press in tuple(self._result_presses.items()):
+            if press.result is result:
                 del self._result_presses[side]
         for side, (tapped, _) in tuple(self._last_taps.items()):
             if tapped is result:
@@ -929,22 +976,32 @@ class SpatialOverlayController:
 
     def _update_result(self, sample, excluded, hits, now):
         if self._drag is not None:
+            if self._reader:
+                self._reader.armed.clear()
             self._move_result(sample, excluded)
             return
+        reader = self._reader
+        tap_limit = self.settings.get("spatial_trigger_tap")
         for side in HANDS:
             hand = sample.hand(side)
             hit = hits.get(side)
+            press = self._result_presses.get(side)
+            if press and press.consumed:
+                if not hand.trigger or hand.pose is None:
+                    self._result_presses.pop(side)
+                continue
             # The hidden game-aligned original can be toggled back if no visible surface won the ray.
             if hit is None and side not in excluded and self.result is not None and not self._shows_result(self.result):
                 plane = self._result_plane(sample)
                 recovery = self._ray_hit(plane, hand)
                 if recovery is not None:
                     hit = ResultHit(self.result, plane, *recovery)
-            if hit is None:
+            if hit is None or (hit.result is not self.result and hit.result not in self.pinned_results):
                 self._result_presses.pop(side, None)
                 continue
             result, plane = hit.result, hit.plane
-            if not self._result_presses and hand.grip and self._prev_grip[side] is False:
+            if hit.kind == "panel" and not self._result_presses and hand.grip and self._prev_grip[side] is False:
+                self._reset_reading()
                 result.detached = True
                 self._drag = PanelDrag(side, np.linalg.inv(hand.pose) @ plane.transform, result)
                 self._last_taps.pop(side, None)
@@ -954,10 +1011,21 @@ class SpatialOverlayController:
                 self._result_presses.pop(side, None)
                 continue
             if hand.trigger and self._prev_trigger[side] is False:
-                self._result_presses[side] = (result, now)
+                self._result_presses[side] = ResultPress(result, now)
+            elif (press and press.result is result and now >= press.started + max(.65, tap_limit)
+                  and (hit.kind == "reader" or self._shows_result(result))):
+                press.consumed = True
+                self._last_taps.pop(side, None)
+                self.input.pulse(side, light=True)
+                close = self._reader is not None and self._reader.result is result
+                self._reset_reading()
+                if not close:
+                    self._reader = ReaderState(result)
+                if not hand.trigger:
+                    self._result_presses.pop(side)
             elif not hand.trigger and self._prev_trigger[side] is True:
                 press = self._result_presses.pop(side, None)
-                if press is None or press[0] is not result or now >= press[1] + self.settings.get("spatial_trigger_tap"):
+                if press is None or press.result is not result or now >= press.started + tap_limit:
                     continue
                 tap = self._last_taps.get(side)
                 if tap is not None and tap[0] is result and now <= tap[1] + DOUBLE_TAP:
@@ -965,61 +1033,168 @@ class SpatialOverlayController:
                     continue
                 self._last_taps[side] = (result, now)
                 result.original = not result.original
+        if reader is not None and reader is self._reader:
+            self._reader_stick(reader, sample, hits, now)
 
     @staticmethod
-    def _hover_index(result, hits):
-        for hit in hits:
-            matches = ((polygon_area(quad), index) for index, (quad, _, _) in enumerate(result.blocks)
-                       if _contains_uv(quad, hit.uv))
-            match = min((item for item in matches if item[0] > 0), default=None)
-            if match is not None:
-                return match[1]
-        margin = 0.015
-        for hit in hits:
-            matches = ((polygon_area(quad), index) for index, (quad, _, _) in enumerate(result.blocks)
-                       if np.all(np.min(quad, axis=0) - margin <= hit.uv)
-                       and np.all(hit.uv <= np.max(quad, axis=0) + margin))
-            match = min((item for item in matches if item[0] > 0), default=None)
-            if match is not None:
-                return match[1]
-        return None
+    def _reader_plane(head):
+        transform = head.copy()
+        transform[:3, 3] += head[:3, :3] @ (0, -.08, -.80)
+        return CapturePlane(transform, .56, .35)
 
-    def _display_result(self, sample, excluded, hits, moved):
+    def _reader_stick(self, reader, sample, hits, now):
+        for side in HANDS:
+            hit = hits.get(side)
+            if hit is None or hit.result is not reader.result:
+                reader.armed.discard(side)
+                continue
+            x, y = sample.hand(side).stick
+            main = max(abs(x), abs(y))
+            if main <= .25:
+                reader.armed.add(side)
+            elif side in reader.armed and main >= .65 and abs(abs(x) - abs(y)) >= .15 - 1e-9:
+                reader.armed.discard(side)
+                if now < reader.cooldown_until:
+                    continue
+                reader.cooldown_until = now + .30
+                if abs(y) > abs(x):
+                    reader.page = min(len(reader.pages) - 1, max(0, reader.page + (1 if y < 0 else -1)))
+                elif reader.original != (x > 0):
+                    reader.original = x > 0
+                    reader.paginate(self.language)
+
+    def _reset_reading(self):
+        self._reader = None
+        self._hover = HoverState()
         self._hover_block = None
+        self.tooltip_surface.hide()
+        self._set_tooltip_alpha(1.)
+        self._tooltip_key = self._tooltip_image = None
+        self._geometry.clear()
+        self._small.clear()
+
+    def _set_tooltip_alpha(self, alpha):
+        if self._tooltip_alpha != alpha and self.tooltip_surface.handle is not None:
+            self.tooltip_surface.set_alpha(alpha)
+            self._tooltip_alpha = alpha
+
+    def _reading_view(self, result, plane, head, font):
+        size = render.spatial_texture_size(result.plane.width, result.plane.height)
+        key = (id(result.blocks), result.original, size, font)
+        cached = self._geometry.get(result)
+        if cached is None or cached[0] != key:
+            cards = render.spatial_card_geometry(result.blocks, result.original, size, font)
+            self._geometry[result] = key, cards
+        else:
+            cards = cached[1]
+        previous = self._small.get(result)
+        if (previous is not None and previous.cards is cards and previous.plane.width == plane.width
+                and previous.plane.height == plane.height and np.array_equal(previous.plane.transform, plane.transform)
+                and np.array_equal(previous.eye, head[:3, 3])):
+            return previous
+        small = previous.small if previous is not None and len(previous.small) == len(cards.quads) else False
+        view = spatial_reading.ReadingView.measure(cards, plane, head, small, previous.layout if previous else None)
+        self._small[result] = view
+        return view
+
+    def _hover_index(self, view, uv, result):
+        stable = self._hover.stable
+        return view.hit(uv, stable[1] if stable and stable[0] is result else None)
+
+    def _track_hover(self, target, views, now):
+        state = self._hover
+        if any(t and t[0] not in views for t in (state.stable, state.shown)):
+            self._hover = state = HoverState()
+        if target != state.candidate:
+            state.candidate, state.since, state.enter_since = target, now, None
+        enter = False
+        if target is not None:
+            result, i = target
+            view = views[result]
+            d = view.distance[i]
+            enter = d >= .65 and (view.small[i] or view.glyph_angle[i] < .45 or d >= 1.20)
+            if enter and state.enter_since is None:
+                state.enter_since = now
+            elif not enter:
+                state.enter_since = None
+            if state.stable is None or now >= state.since + .10:
+                state.stable = target
+        elif now >= state.since + .14:
+            state.stable = None
+
+        if enter and target == state.stable:
+            delay = .10 if state.shown is not None and target != state.shown else .16
+            if now >= state.enter_since + delay:
+                state.shown = target
+        if state.shown is None or state.shown[0] not in views:
+            return 0.
+        result, i = state.shown
+        view = views[result]
+        d = view.distance[i]
+        near = d <= .55 or (d <= 1. and view.glyph_angle[i] >= .60 and not view.small[i])
+        if near or (target is None and now >= state.since + .14) or (
+                state.stable == target and target is not None and state.shown != target):
+            if state.fade_since is None:
+                state.fade_since = now if near or target is not None else state.since + .14
+            alpha = max(0., 1. - (now - state.fade_since) / .10)
+            if now >= state.fade_since + .10:
+                state.shown = state.transform = state.fade_since = None
+                return 0.
+            return alpha
+        state.fade_since = None
+        return 1.
+
+    def _display_result(self, sample, excluded, hits, moved, now, dt):
         if self.hiding_for_capture:
-            self.tooltip_surface.hide()
             return
         entries = tuple(self._result_entries())
         visible = {result for result, _ in entries if self._shows_result(result)}
-        if moved or any(hit.result not in visible for hit in hits.values()) or any(
+        if moved or any(hit.kind == "panel" and hit.result not in visible for hit in hits.values()) or any(
                 surface.visible != (result in visible) for result, surface in entries):
             hits = self._result_hits(sample, excluded, visible_only=False)
         pointers = sorted(hits.values(), key=lambda hit: hit.distance)
         opacity, font = _settings_values(self.settings, ("spatial_alpha", "spatial_font_scale"))
+        views = {r: self._reading_view(r, self._result_plane(sample, r), sample.head, font) for r in visible}
+        target = None
+        if self._reader is None and self._drag is None:
+            candidates = []
+            for hit in pointers:
+                if hit.kind == "panel" and hit.result in views:
+                    match = self._hover_index(views[hit.result], hit.uv, hit.result)
+                    if match is not None:
+                        candidates.append((match[0], hit.distance, match[1:], hit.result, match[-1]))
+            if candidates:
+                target = min(candidates, key=lambda item: item[:3])[-2:]
+        alpha = self._track_hover(target, views, now)
+        stable = self._hover.stable
+        self._hover_block = stable[1] if stable and stable[0] is self.result else None
         displayed = set()
-        hovered = {}
         for result, surface in entries:
-            if result not in visible:
+            view = views.get(result)
+            if view is None:
                 surface.hide()
                 continue
-            aimed = [hit for hit in pointers if hit.result is result]
-            hover = (self._hover_index(result, aimed)
-                     if self._drag is None or self._drag.result is not result else None)
-            plane = aimed[0].plane if aimed else self._result_plane(sample, result)
-            if self._show_result(result, surface, plane, opacity, font, hover):
+            hover = stable[1] if stable and stable[0] is result else None
+            if self._show_result(result, surface, view.plane, opacity, font, hover, view.badges):
                 displayed.add(result)
-                if result is self.result:
-                    self._hover_block = hover
-                if hover is not None:
-                    hovered[result] = hover
 
-        tooltip = next((hit for hit in pointers if hit.result in hovered), None)
-        if tooltip is None or self._drag is not None:
-            self.tooltip_surface.hide()
+        reader = self._reader
+        if reader:
+            if reader.language != self.language or not reader.pages:
+                reader.paginate(self.language)
+            key = ('reader', reader.result.capture_id, reader.page, reader.original, self.language)
+            self.tooltip_surface.show(self._reader_plane(sample.head), key,
+                                      lambda: render.render_spatial_reader_page(reader.pages, reader.page, self.language))
+        elif alpha > 0 and self._hover.shown[0] in displayed:
+            result, index = self._hover.shown
+            self._show_tooltip(result, views[result].plane, index, sample.head, now, dt)
+            self._set_tooltip_alpha(alpha)
         else:
-            self._show_tooltip(tooltip.result, tooltip.plane, hovered[tooltip.result])
+            self.tooltip_surface.hide()
+            self._set_tooltip_alpha(1.)
 
-        pointer = next((hit for hit in pointers if hit.result in displayed), None)
+        pointer = next((hit for hit in pointers if (hit.kind == "panel" and hit.result in displayed)
+                        or (hit.kind == "reader" and reader and reader.result is hit.result)), None)
         if pointer is None:
             self.cursor_surface.hide()
         else:
@@ -1027,34 +1202,59 @@ class SpatialOverlayController:
             transform[:3, 3] = pointer.plane.local_to_world(pointer.uv) + transform[:3, 2] * 0.003
             self.cursor_surface.show(CapturePlane(transform, 0.014, 0.014), True, render.render_cursor_dot)
 
-    def _show_tooltip(self, result, plane, hover):
-        quad, source, translation = result.blocks[hover]
-        key = (result.capture_id, hover, self.language)
-        if key != self._tooltip_key:
+    def _show_tooltip(self, result, plane, index, head, now, dt):
+        quad, source, translation = result.blocks[index]
+        key = ('hover', result.capture_id, index, self.language)
+        changed = key != self._tooltip_key
+        if changed:
             self._tooltip_image = render.render_spatial_bilingual_tooltip(source, translation, self.language)
             self._tooltip_key = key
         image = self._tooltip_image
-        # Scale the image uniformly so narrow cards keep the same text size.
-        meters_per_pixel = min(0.44, max(0.32, plane.width * 0.62)) / 720
-        width, height = image.width * meters_per_pixel, image.height * meters_per_pixel
-        lo, hi = np.min(quad, axis=0), np.max(quad, axis=0)
-        top_center = ((lo[0] + hi[0]) / 2, lo[1])
-        transform = plane.transform.copy()
-        transform[:3, 3] = (plane.local_to_world(top_center)
-                            + transform[:3, 1] * (height / 2 + 0.012)
-                            + transform[:3, 2] * 0.006)
-        self.tooltip_surface.show(CapturePlane(transform, width, height), key, lambda: image)
+        width, height = .40, .40 * image.height / image.width
+        # Compare the block and the card in head-local perspective at the card depth.
+        local = (plane.local_to_world(quad) - head[:3, 3]) @ head[:3, :3]
+        xy = local[:, :2] * (.80 / np.maximum(-local[:, 2:], 1e-6))
+        margin = .80 * math.tan(math.radians(1))
+        lo, hi = xy.min(axis=0) - margin, xy.max(axis=0) + margin
+
+        def overlap(x):
+            dx = max(0., min(hi[0], x + width / 2) - max(lo[0], x - width / 2))
+            dy = max(0., min(hi[1], -.15 + height / 2) - max(lo[1], -.15 - height / 2))
+            return dx * dy
+        state = self._hover
+        preferred = min((-.22, .22), key=lambda x: (overlap(x), x * xy[:, 0].mean())) if overlap(0.) else 0.
+        if changed or state.transform is None:
+            state.offset, state.conflict_since = preferred, None
+        elif preferred != state.offset:
+            if state.conflict_since is None:
+                state.conflict_since = now
+            elif now >= state.conflict_since + .15:
+                state.offset, state.conflict_since = preferred, None
+        else:
+            state.conflict_since = None
+        target = head.copy()
+        target[:3, 3] += head[:3, :3] @ (state.offset, -.15, -.80)
+        if state.transform is None:
+            state.transform = target
+        else:
+            weight = -math.expm1(-dt / .08)
+            transform = state.transform
+            angle, axis = _rotation_delta(transform[:3, :3], target[:3, :3])
+            if axis is not None:
+                transform[:3, :3] = transform[:3, :3] @ _slerp_delta(axis, angle, weight)
+            transform[:3, 3] += weight * (target[:3, 3] - transform[:3, 3])
+        self.tooltip_surface.show(CapturePlane(state.transform, width, height), key, lambda: image)
 
     @staticmethod
-    def _show_result(result, surface, plane, opacity, font, hover):
-        key = (result.capture_id, result.original, opacity, font, hover)
+    def _show_result(result, surface, plane, opacity, font, hover, badges):
+        key = (result.capture_id, result.original, opacity, font, hover, badges)
 
         def image():
             index = 1 if result.original else 2
             return render.render_spatial_result(
                 result.plane.width, result.plane.height,
                 [(block[0], block[index]) for block in result.blocks], opacity, font,
-                hover_index=hover, callout_text=None,
+                hover_index=hover, badges=badges,
             )
 
         shown = surface.show(plane, key, image)

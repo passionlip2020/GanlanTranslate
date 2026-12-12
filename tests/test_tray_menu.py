@@ -1,6 +1,7 @@
 """托盘右键菜单（qt_ui/tray.py）和 panel_launcher 按角色开关悬浮窗。不显示窗口、不连 5001。"""
 import os
 import sys
+from types import SimpleNamespace
 
 import pytest
 
@@ -33,7 +34,7 @@ class _SyncThread:
 def menu(qapp, monkeypatch):
     calls = []
     monkeypatch.setattr(tray, '_api', lambda path, body=None, timeout=3.0: calls.append((path, body)) or {})
-    monkeypatch.setattr(tray.threading, 'Thread', _SyncThread)
+    monkeypatch.setattr(tray, 'threading', SimpleNamespace(Thread=_SyncThread))
     monkeypatch.setattr(tray, '_lang', lambda: 'zh-CN')
     m = tray.TrayMenu(QIcon())
     m.calls = calls

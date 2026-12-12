@@ -112,12 +112,12 @@ def test_plain_pcm_endpoint_falls_back_to_float32(mf, capsys):
     assert 'Fake Mic' in out and '0x0001 / 2ch / 48000Hz / 16bit' in out
 
 
-def test_float32_endpoint_keeps_soundcard_path(mf, capsys):
+def test_float32_endpoint_uses_packed_format_without_fallback_message(mf, capsys):
     client = FakeAudioClient(mf, float32_extensible())
     recorder = wm._open_recorder(FakeMicrophone(client), 16000, 1, 1024)
 
     assert isinstance(recorder, mf._Recorder)
-    # SoundCard edits the device format in place; only the fallback prints.
+    # Native float32 devices keep the normal quiet startup.
     initialized = wm._WaveFormatEx.from_buffer_copy(client.initialized[:18])
     assert (initialized.wFormatTag, initialized.nChannels, initialized.nSamplesPerSec) == (0xFFFE, 1, 16000)
     assert capsys.readouterr().out == ''
@@ -175,3 +175,163 @@ def test_plain_pcm_channel_fallback_preserves_endpoint_and_releases_resources(mf
     finally:
         devices.release(session)
     assert client.released == len(freed) == 2
+
+@pytest.mark.parametrize('failure', ['get-id', 'friendly-name', None])
+def test_native_endpoint_allocations_are_freed_on_success_and_failure(mf, monkeypatch, failure):
+    from unittest.mock import Mock
+    import soundcard
+
+    ffi = mf._ffi
+    ole32 = ctypes.WinDLL('ole32')
+    ole32.CoTaskMemAlloc.argtypes = [ctypes.c_size_t]
+    ole32.CoTaskMemAlloc.restype = ctypes.c_void_p
+    endpoint_id = '{0.0.1.00000000}.{test-microphone}'
+    friendly_name = '甘岚测试麦克风'
+    allocations, released, references = [], [], []
+
+    def allocate_text(text):
+        encoded = (text + '\0').encode('utf-16-le')
+        address = ole32.CoTaskMemAlloc(len(encoded))
+        ctypes.memmove(address, encoded, len(encoded))
+        allocations.append(address)
+        return address
+
+    def interface(name, **methods):
+        def release(_this):
+            released.append(name)
+            return 0
+
+        table = ffi.new(f'{name}Vtbl *')
+        for method, implementation in {**methods, 'Release': release}.items():
+            callback = ffi.callback(ffi.typeof(getattr(table, method)), implementation)
+            setattr(table, method, callback)
+            references.append(callback)
+        instance = ffi.new(f'{name} *', {'lpVtbl': table})
+        references.extend([table, instance])
+        return instance
+
+    def get_id(_this, out):
+        out[0] = ffi.cast('LPWSTR', allocate_text(endpoint_id))
+        return -1 if failure == 'get-id' else 0
+
+    def get_value(_this, _key, out):
+        out.vt = 31
+        out.data = ffi.cast('void *', allocate_text(friendly_name))
+        return -1 if failure == 'friendly-name' else 0
+
+    store = interface('IPropertyStore', GetValue=get_value)
+
+    def open_store(_this, _access, out):
+        out[0] = store
+        return 0
+
+    def get_mix_format(_this, out):
+        data = pcm16_stereo_waveformatex()
+        address = ole32.CoTaskMemAlloc(len(data))
+        ctypes.memmove(address, data, len(data))
+        allocations.append(address)
+        out[0] = ffi.cast('WAVEFORMATEXTENSIBLE *', address)
+        return 0
+
+    client = interface('IAudioClient', GetMixFormat=get_mix_format)
+
+    def activate(_this, _iid, _context, _params, out):
+        out[0] = ffi.cast('void *', client)
+        return 0
+
+    device = interface('IMMDevice', GetId=get_id, OpenPropertyStore=open_store, Activate=activate)
+
+    def item(_this, _index, out):
+        out[0] = device
+        return 0
+
+    def count(_this, out):
+        out[0] = 1
+        return 0
+
+    collection = interface('IMMDeviceCollection', Item=item, GetCount=count)
+
+    def enumerate_endpoints(_this, _flow, _state, out):
+        out[0] = collection
+        return 0
+
+    def default(_this, _flow, _role, out):
+        out[0] = device
+        return 0
+
+    enumerator = interface('IMMDeviceEnumerator', EnumAudioEndpoints=enumerate_endpoints,
+                           GetDefaultAudioEndpoint=default, GetDevice=item)
+
+    def create(_class, _outer, _context, _interface, out):
+        out[0] = ffi.cast('void *', enumerator)
+        return 0
+
+    freed, cleared = [], []
+
+    def free(pointer):
+        freed.append(int(ffi.cast('uintptr_t', pointer)))
+        mf._ole32.CoTaskMemFree(pointer)
+
+    def clear(pointer):
+        cleared.append(int(ffi.cast('uintptr_t', pointer.data)))
+        return mf._ole32.PropVariantClear(pointer)
+
+    monkeypatch.setattr(wm, 'soundcard_backend', Mock())
+    monkeypatch.setattr(soundcard, 'mediafoundation', SimpleNamespace(
+        _ffi=ffi, _com=mf._com, _guidof=mf._guidof,
+        _ole32=SimpleNamespace(CoCreateInstance=create, CoTaskMemFree=free, PropVariantClear=clear),
+    ))
+    devices = wm.WasapiAudioDevices(apartment=nullcontext)
+    result = devices.list_inputs()
+    assert result['default_id'] == (None if failure else wm.PREFIX + endpoint_id)
+    if failure is None:
+        assert [(d['id'], d['name'], d['max_input_channels']) for d in result['devices']] == [
+            (wm.PREFIX + endpoint_id, friendly_name, 2),
+        ]
+        assert devices.resolve(wm.PREFIX + endpoint_id) == wm.PREFIX + endpoint_id
+        assert devices.resolve(None) == wm.PREFIX + endpoint_id
+        session, _ = devices.acquire(wm.PREFIX + endpoint_id)
+        assert session.info['defaultSampleRate'] == 48000
+        devices.release(session)
+        assert released.count('IAudioClient') == 2
+    else:
+        assert result['devices'] == []
+    assert sorted(allocations) == sorted(freed + cleared)
+    assert released.count('IPropertyStore') == len(cleared)
+    assert released.count('IMMDeviceCollection') >= 1
+    assert released.count('IMMDevice') >= 2
+    assert released.count('IMMDeviceEnumerator') >= 2
+
+
+@pytest.mark.parametrize('failure', ['get-service', 'start', 'stop'])
+def test_stream_releases_both_clients_on_native_failure(mf, failure):
+    ffi = mf._ffi
+    releases = []
+
+    @ffi.callback(ffi.typeof(ffi.new('IAudioCaptureClientVtbl *').Release))
+    def release(_this):
+        releases.append('capture')
+        return 0
+
+    table = ffi.new('IAudioCaptureClientVtbl *', {'Release': release})
+    capture = ffi.new('IAudioCaptureClient *', {'lpVtbl': table})
+    client = FakeAudioClient(mf, float32_extensible())
+
+    def get_service(_this, _iid, out):
+        out[0] = ffi.cast('void *', capture)
+        return -1 if failure == 'get-service' else 0
+
+    client.GetService = get_service
+    client.Start = lambda _this: -1 if failure == 'start' else 0
+    client.Stop = lambda _this: -1 if failure == 'stop' else 0
+
+    if failure == 'stop':
+        stream = wm.WasapiStream(FakeMicrophone(client), 16000, 1, 1024)
+        with pytest.raises(RuntimeError):
+            stream.close()
+        stream.close()
+    else:
+        with pytest.raises(RuntimeError):
+            wm.WasapiStream(FakeMicrophone(client), 16000, 1, 1024)
+    assert releases == ['capture']
+    assert client.released == 1

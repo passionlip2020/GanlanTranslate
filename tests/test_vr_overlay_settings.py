@@ -1,5 +1,7 @@
 from itertools import combinations
 import json
+import subprocess
+import sys
 import time
 from unittest.mock import Mock, call
 
@@ -10,7 +12,7 @@ import pytest
 import config
 import vr_bridge
 from ui import app as web
-from vr_overlay import main, render
+from vr_overlay import main, render, settings as vr_settings
 from vr_overlay.link import MainLink
 from vr_overlay.settings import DEFAULTS, MOUNTS, Settings
 from vr_overlay.spatial_input import HandInput, InputFrame
@@ -43,6 +45,9 @@ def test_overlay_lifecycle_creates_only_world_surfaces_and_handles_quit(monkeypa
                             version=0, scroll=0, dashboard=False, capturing=False)
         app.unified.frame()
         overlay.createOverlay.assert_called_once_with(main.APP_KEY + '.unified', main.APP_KEY + '.unified')
+        handle = main.APP_KEY + '.unified'
+        overlay.setOverlayInputMethod.assert_called_once_with(handle, openvr.VROverlayInputMethod_None)
+        overlay.setOverlayFlag.assert_any_call(handle, openvr.VROverlayFlags_MakeOverlaysInteractiveIfVisible, False)
         overlay.createDashboardOverlay.assert_not_called()
         assert not any(name.startswith('dash') for name in vars(app))
 
@@ -59,14 +64,235 @@ def test_overlay_lifecycle_creates_only_world_surfaces_and_handles_quit(monkeypa
     overlay.destroyOverlay.assert_called_once_with(main.APP_KEY + '.unified')
 
 
+@pytest.mark.parametrize('failure', ['openvr', 'overlay', None])
+def test_main_reports_ready_only_after_successful_vr_initialization(monkeypatch, failure):
+    lifecycle = Mock()
+    link = lifecycle.link
+    app = lifecycle.app
+    app.settings = Settings(None)
+    monkeypatch.setattr(main, 'setup_logging', Mock())
+    monkeypatch.setattr(main, 'register_with_steamvr', Mock())
+    monkeypatch.setattr(main, 'Settings', lambda: app.settings)
+    monkeypatch.setattr(main, 'MainLink', lambda *_: link)
+    monkeypatch.setattr(main.openvr, 'init', lifecycle.initialize_openvr)
+    monkeypatch.setattr(main.openvr, 'shutdown', Mock())
+    monkeypatch.setattr(main, 'OverlayApp', lifecycle.initialize_app)
+    lifecycle.initialize_app.return_value = app
+    if failure == 'openvr':
+        lifecycle.initialize_openvr.side_effect = RuntimeError('init')
+        assert main.main([]) == 1
+    elif failure == 'overlay':
+        lifecycle.initialize_app.side_effect = RuntimeError('init')
+        with pytest.raises(RuntimeError, match='init'):
+            main.main([])
+    else:
+        assert main.main([]) == 0
+        assert lifecycle.mock_calls[:5] == [
+            call.link.start(), call.initialize_openvr(openvr.VRApplication_Overlay),
+            call.initialize_app(link, app.settings), call.link.set_ready(0), call.app.run(),
+        ]
+    if failure:
+        link.set_ready.assert_not_called()
+    link.stop.assert_called_once_with()
+
+
 @pytest.fixture
-def vr_client(monkeypatch):
+def vr_client(monkeypatch, tmp_path):
     monkeypatch.setattr(config, 'VR_OVERLAY_ENABLED', True)
     monkeypatch.setattr(config, 'DISPLAY_MODE', 'desktop')
     monkeypatch.setattr(config, 'CONFIG_APPLIED_AT_MS', 1)
     monkeypatch.setattr(vr_bridge, '_overlay_seen_at', 0.0)
     monkeypatch.setattr(vr_bridge, '_overlay_info', {})
+    monkeypatch.setattr(vr_settings, 'SETTINGS_PATH', tmp_path / 'settings.json')
+    monkeypatch.setattr(web, '_vr_commands', [])
     return web.app.test_client()
+
+
+@pytest.mark.parametrize('legacy', [False, True])
+def test_desktop_reset_persists_only_overlay_pose_and_visibility(tmp_path, legacy):
+    path = tmp_path / 'vr_overlay' / 'settings.json'
+    old = {'left_wrist': 'off', 'right_wrist': 'screen', 'space_x': 0.2, 'space_roll': 38,
+           'space_locked': True, 'space_follow_head_y': True, 'wrist_width': 0.24, 'wrist_spin': 80,
+           'wrist_alpha': 0.61, 'panel_bg_alpha': 0.7, 'wrist_font_scale': 1.25, 'gaze_only': False,
+           'spatial_enabled': False, 'spatial_distance': 2.2, 'keyboard_lang': 'ja', 'future_option': 'keep'}
+    if legacy:
+        path.parent.mkdir()
+        path.write_text(json.dumps(old), encoding='utf-8')
+    settings = Settings(path)
+    assert settings.get('mount') == ('right_wrist' if legacy else 'left_wrist')
+    assert settings.reset_overlay_position() == 1
+    assert settings.reset_overlay_position() == 2
+    expected = {
+        'mount': 'space', 'space_width': 0.56, 'space_x': 0, 'space_y': 0, 'space_z': 0,
+        'space_pitch': 0, 'space_yaw': 0, 'space_roll': 0, 'space_locked': False, 'space_follow_head_y': False,
+        'wrist_width': 0.12, 'wrist_along': 0.12, 'wrist_out': 0.045, 'wrist_up': -0.01,
+        'wrist_offset_x': 0, 'wrist_offset_y': 0, 'wrist_offset_z': 0,
+        'wrist_roll': 0, 'wrist_pitch': 0, 'wrist_yaw': 0, 'wrist_spin': 0, 'overlay_visible': True,
+    }
+    assert json.loads(path.read_text(encoding='utf-8')) == {
+        **(old if legacy else {}), **expected, 'overlay_reset_version': 2,
+    }
+    loaded = Settings(path)
+    assert loaded.overlay_reset_version == 2
+    assert all(loaded.get(key) == value for key, value in expected.items())
+
+
+def test_concurrent_vr_adjustments_and_desktop_resets_merge_latest_disk_state(tmp_path):
+    path = tmp_path / 'settings.json'
+    settings = Settings(path)
+    settings.set_many({'mount': 'right_wrist', 'space_width': 0.79, 'overlay_visible': False})
+    # Each process keeps its own Settings instance, as the desktop and VR processes do.
+    worker = """
+import sys
+from pathlib import Path
+from time import sleep
+from vr_overlay.settings import Settings
+
+settings = Settings(sys.argv[1])
+gate = Path(sys.argv[2])
+gate.with_suffix('.' + sys.argv[3]).touch()
+while not gate.exists():
+    sleep(0.01)
+for _ in range(6):
+    settings.adjust('wrist_font_scale', 0.01)
+    settings.reset_overlay_position()
+"""
+    gate = tmp_path / 'start'
+    processes = []
+    try:
+        for index in range(2):
+            processes.append(subprocess.Popen(
+                [sys.executable, '-c', worker, str(path), str(gate), str(index)],
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+            ))
+        deadline = time.monotonic() + 10
+        while not all(gate.with_suffix(f'.{index}').is_file() for index in range(2)):
+            assert time.monotonic() < deadline, 'VR settings workers did not reach the barrier'
+            time.sleep(0.01)
+        gate.touch()
+        for process in processes:
+            stdout, stderr = process.communicate(timeout=15)
+            assert process.returncode == 0, stdout + stderr
+    finally:
+        for process in processes:
+            if process.poll() is None:
+                process.kill()
+                process.communicate()
+    loaded = Settings(path)
+    assert loaded.overlay_reset_version == 12
+    assert loaded.get('wrist_font_scale') == 1.12
+    assert loaded.get('mount') == 'space' and loaded.get('space_width') == 0.56 and loaded.get('overlay_visible')
+    assert not list(tmp_path.glob('*.tmp'))
+
+
+def test_reset_route_rejects_cross_origin_and_reports_replace_failure(vr_client, monkeypatch):
+    path = '/api/vr/reset-overlay-position'
+    for origin in ('http://example.test', 'https://localhost'):
+        response = vr_client.post(path, headers={'Origin': origin})
+        assert response.status_code == 403 and response.json['error_code'] == 'forbidden'
+
+    settings = Settings(vr_settings.SETTINGS_PATH)
+    settings.set('mount', 'right_wrist')
+    before = settings.path.read_bytes()
+    replace = Mock(side_effect=PermissionError('file in use'))
+    monkeypatch.setattr(vr_settings.os, 'replace', replace)
+    response = vr_client.post(path, headers={'Origin': 'http://localhost'})
+    assert response.status_code == 500
+    assert response.json == {'success': False, 'error_code': 'overlay_reset_write_failed'}
+    replace.assert_called_once()
+    assert settings.path.read_bytes() == before
+    assert not list(settings.path.parent.glob('*.tmp'))
+    assert web._vr_payload()['overlay_reset_version'] == 0
+
+
+def test_reset_status_distinguishes_heartbeat_readiness_and_application(vr_client):
+    path = '/api/vr/reset-overlay-position'
+    hello = '/api/vr/hello'
+    assert vr_client.post(hello, json={'version': '1.1.3', 'applied_reset_version': 1}).status_code == 200
+    status = vr_client.get('/api/status').json['vr_overlay']
+    assert status['connected'] and not status['ready'] and status['applied_reset_version'] == 0
+    assert vr_client.post(path).json == {'success': True, 'status': 'saved', 'overlay_reset_version': 1}
+
+    assert vr_client.post(hello, json={'ready': True}).json['overlay_reset_version'] == 1
+    assert vr_client.post(path).json == {'success': True, 'status': 'pending', 'overlay_reset_version': 2}
+    assert vr_client.get('/api/status').json['vr_overlay']['applied_reset_version'] == 0
+    vr_client.post(hello, json={'ready': True, 'applied_reset_version': 2})
+    status = vr_client.get('/api/status').json['vr_overlay']
+    assert status['connected'] and status['ready'] and status['applied_reset_version'] == 2
+
+    vr_client.post('/api/vr/overlay-enabled', json={'enabled': False})
+    assert vr_client.post(path).json == {'success': True, 'status': 'saved', 'overlay_reset_version': 3}
+    response = vr_client.post(hello, json={'ready': True, 'applied_reset_version': 2}).json
+    assert not response['vr_overlay_enabled'] and response['overlay_reset_version'] == 3
+    vr_client.post('/api/vr/overlay-enabled', json={'enabled': True})
+    assert web._vr_payload()['overlay_reset_version'] == 3
+
+
+def test_reset_hello_recovers_lost_udp_and_orders_late_wrist_commands(vr_client, monkeypatch):
+    link = MainLink(udp_port=0)
+    app = main.OverlayApp.__new__(main.OverlayApp)
+    app.settings, app.link = Settings(vr_settings.SETTINGS_PATH), link
+    app.unified = Mock()
+    delayed_hello = None
+
+    def request(path, body, **_):
+        if delayed_hello is not None:
+            return True, delayed_hello
+        response = vr_client.post(path, json=body)
+        return response.status_code == 200, response.json
+
+    def poll_hello():
+        link._stop.clear()
+        link._hello_loop()
+        link._stop.clear()
+
+    monkeypatch.setattr(link, 'request', request)
+    monkeypatch.setattr(link._stop, 'wait', lambda _: link._stop.set())
+    try:
+        vr_client.post('/api/vr/wrist', json={'side': 'both', 'content': 'off'})
+        old = web._vr_payload()
+        link._receive_payload(dict(old))
+        version = vr_client.post('/api/vr/reset-overlay-position').json['overlay_reset_version']
+        # Even before the reset is advertised, a buffered command cannot overwrite the new disk state.
+        app.apply_link_commands()
+        assert app.settings.get('overlay_visible')
+        app.unified.hide_and_cancel.assert_not_called()
+        assert not web._vr_payload()['commands']
+
+        poll_hello()
+        link._receive_payload(dict(old))
+        app.apply_link_commands()
+        assert app._pending_reset_version() == version
+        assert app.settings.get('mount') == 'space'
+
+        vr_client.post('/api/vr/wrist', json={'side': 'right', 'content': 'self'})
+        latest = web._vr_payload()
+        link._receive_payload(dict(latest))
+        link._receive_payload(dict(latest))
+        link._receive_payload(dict(old))
+        app.apply_link_commands()
+        assert app.settings.get('mount') == 'space'
+        assert len(app._wrist_commands) == 1
+        assert app.settings.mark_reset_applied(version)
+        app.apply_link_commands()
+        assert app.settings.get('mount') == 'right_wrist' and app.settings.get('overlay_visible')
+        assert Settings(app.settings.path).applied_reset_version == version
+
+        link.set_ready(0)
+        link.acknowledge_reset(version)
+        poll_hello()
+        assert vr_client.get('/api/status').json['vr_overlay']['applied_reset_version'] == version
+        delayed_hello = vr_client.post('/api/vr/hello', json={'ready': True, 'applied_reset_version': version}).json
+
+        next_version = vr_client.post('/api/vr/reset-overlay-position').json['overlay_reset_version']
+        link._receive_payload(web._vr_payload())
+        poll_hello()
+        link._receive_payload(dict(latest))
+        app.apply_link_commands()
+        assert app._pending_reset_version() == next_version
+        assert app.settings.get('mount') == 'space' and not app._wrist_commands
+    finally:
+        link.stop()
 
 
 def test_vr_enablement_snapshots_and_legacy_desktop_panel_opt_in(vr_client, monkeypatch):
@@ -125,11 +351,11 @@ def test_bridge_sends_for_both_display_modes_only_while_vr_is_enabled(monkeypatc
     def step(_):
         state = next(states, None)
         if state is None:
-            return True
-        config.DISPLAY_MODE, config.VR_OVERLAY_ENABLED = state
-        return False
+            bridge._stop.set()
+        else:
+            config.DISPLAY_MODE, config.VR_OVERLAY_ENABLED = state
 
-    monkeypatch.setattr(bridge._stop, 'wait', step)
+    monkeypatch.setattr(bridge._wake, 'wait', step)
     bridge._run()
     assert provider.call_count == 2
     assert [json.loads(entry.args[0]) for entry in socket.sendto.call_args_list] == [

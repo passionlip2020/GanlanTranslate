@@ -15,6 +15,7 @@ import time
 from typing import Callable, Optional
 
 import config
+from vr_overlay.settings import APPLIED_RESET_VERSION, reset_version
 
 SEND_INTERVAL = 0.15
 HEARTBEAT_INTERVAL = 1.0
@@ -37,8 +38,12 @@ def mark_overlay_seen(info: Optional[dict] = None) -> None:
 def overlay_status() -> dict:
     with _lock:
         age = time.time() - _overlay_seen_at if _overlay_seen_at else None
+        connected = age is not None and age < 6.0
+        reported_ready = _overlay_info.get('ready') is True
         return {
-            'connected': age is not None and age < 6.0,
+            'connected': connected,
+            'ready': connected and reported_ready,
+            APPLIED_RESET_VERSION: reset_version(_overlay_info.get(APPLIED_RESET_VERSION)) if reported_ready else 0,
             'last_seen_ago': round(age, 1) if age is not None else None,
             'info': dict(_overlay_info),
         }
@@ -81,23 +86,60 @@ def _encode(payload: dict) -> bytes:
 class VRBridge:
     def __init__(self, payload_provider: Callable[[], dict]):
         self._provider = payload_provider
-        self._sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        self._sock: Optional[socket.socket] = None
+        self._lifecycle_lock = threading.Lock()
         self._thread: Optional[threading.Thread] = None
         self._stop = threading.Event()
+        self._wake = threading.Event()
 
     def start(self) -> None:
-        if self._thread and self._thread.is_alive():
-            return
-        self._thread = threading.Thread(target=self._run, name='vr-bridge', daemon=True)
-        self._thread.start()
+        with self._lifecycle_lock:
+            if self._thread and self._thread.is_alive():
+                return
+            self._stop.clear()
+            thread = threading.Thread(target=self._run, name='vr-bridge', daemon=True)
+            self._thread = thread
+            try:
+                thread.start()
+            except BaseException:
+                self._thread = None
+                raise
 
     def stop(self) -> None:
-        self._stop.set()
+        with self._lifecycle_lock:
+            self._stop.set()
+            self._wake.set()
+            thread = self._thread
+        if thread is not None and thread is not threading.current_thread():
+            thread.join()
+            with self._lifecycle_lock:
+                if self._thread is thread:
+                    self._thread = None
 
     def _run(self) -> None:
+        try:
+            sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        except OSError as exc:
+            print(f'[VR] 创建推送套接字失败: {exc}')
+            return
+        with self._lifecycle_lock:
+            self._sock = sock
+        try:
+            self._send_loop(sock)
+        finally:
+            sock.close()
+            with self._lifecycle_lock:
+                if self._sock is sock:
+                    self._sock = None
+
+    def _send_loop(self, sock: socket.socket) -> None:
         last_data = b''
         last_sent = 0.0
-        while not self._stop.wait(SEND_INTERVAL):
+        while not self._stop.is_set():
+            self._wake.wait(SEND_INTERVAL)
+            self._wake.clear()
+            if self._stop.is_set():
+                break
             if not bool(getattr(config, 'VR_OVERLAY_ENABLED', True)):
                 last_data = b''
                 continue
@@ -106,6 +148,8 @@ class VRBridge:
             except Exception as exc:
                 print(f'[VR] 生成推送数据失败: {exc}')
                 continue
+            if self._stop.is_set():
+                break
             # 时间戳不参与「有没有变化」的比较
             body = _encode(payload)
             now = time.time()
@@ -113,7 +157,7 @@ class VRBridge:
                 continue
             try:
                 port = int(getattr(config, 'VR_OVERLAY_UDP_PORT', 5012))
-                self._sock.sendto(body, ('127.0.0.1', port))
+                sock.sendto(body, ('127.0.0.1', port))
             except OSError:
                 # 附属程序没开时 Windows 可能报 10054，忽略
                 pass
@@ -126,7 +170,22 @@ _bridge: Optional[VRBridge] = None
 
 def start_bridge(payload_provider: Callable[[], dict]) -> VRBridge:
     global _bridge
-    if _bridge is None:
-        _bridge = VRBridge(payload_provider)
-        _bridge.start()
-    return _bridge
+    with _lock:
+        if _bridge is None:
+            _bridge = VRBridge(payload_provider)
+        bridge = _bridge
+    bridge.start()
+    return bridge
+
+
+def stop_bridge() -> None:
+    with _lock:
+        bridge = _bridge
+    if bridge is not None:
+        bridge.stop()
+
+
+def request_update() -> None:
+    with _lock:
+        if _bridge is not None:
+            _bridge._wake.set()

@@ -46,6 +46,8 @@ class AppState:
         self.audio_send_generation: int = 0
         self.stop_event: Optional[asyncio.Event] = None
         self.main_loop: Optional[asyncio.AbstractEventLoop] = None
+        self.accepting_runtime_work = True
+        self.runtime_tasks: set[asyncio.Task] = set()
 
         # ---- 语音识别 ----
         self.recognition_active: bool = False
@@ -100,6 +102,7 @@ class AppState:
         self.prepare_others_asr = None
         self.set_others_asr_enabled = None
         self.others_audio_generation = 0
+        self.others_capture = None
         self.others_capture_status: str = "idle"
         self.others_capture_pid: Optional[int] = None
 
@@ -124,9 +127,23 @@ class AppState:
         # ---- VRChat 麦克风状态 ----
         self.vrchat_mic_open: bool = True   # VRChat 麦克风是否开启（决定是否翻译）
         self.vrchat_mic_detail: str = ""    # 检测详情（供 UI 展示）
+        self.vrchat_mic_snapshot = None
         self.vrchat_mic_checked_at: Optional[float] = None  # 最近一次检测时间（time.time()）
         self.last_osc_mute_event_at: Optional[float] = None  # 最近一次收到 OSC MuteSelf 推送（time.monotonic()）
         self.mic_sync_revision = 0
+
+    def track_runtime_task(self, task: asyncio.Task) -> asyncio.Task:
+        self.runtime_tasks.add(task)
+        task.add_done_callback(self.runtime_tasks.discard)
+        return task
+
+    def schedule_runtime_task(self, work, *args, **kwargs) -> None:
+        if self.accepting_runtime_work:
+            self.track_runtime_task(asyncio.create_task(work(*args, **kwargs)))
+
+    async def drain_runtime_tasks(self) -> None:
+        while self.runtime_tasks:
+            await asyncio.gather(*self.runtime_tasks, return_exceptions=True)
 
     def update_subtitles(
         self,

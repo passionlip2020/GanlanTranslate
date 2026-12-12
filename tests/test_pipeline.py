@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from unittest.mock import MagicMock, patch
 
+import pytest
+
 from streaming_translation import (
     DEFAULT_API_TYPE,
     TRANSLATION_API_CLASS_REGISTRY,
@@ -20,6 +22,7 @@ from streaming_translation.pipeline import (
     _get_api_class,
     _is_primary_config_changed,
     _normalize_optional_language_code,
+    close_translation_apis,
 )
 
 
@@ -143,21 +146,114 @@ class TestReinitializeTranslator:
 
         assert state.secondary_translator is None
 
-    def test_backwards_translator_always_set(self):
+    @pytest.mark.parametrize(("api_type", "reverse_api_type"), [
+        ("openrouter_streaming", "openrouter"),
+        ("openrouter", "openrouter"),
+        ("qwen_mt", "qwen_mt"),
+        ("local_llm", "local_llm"),
+        ("google_web", "google_web"),
+        ("google_dictionary", "google_dictionary"),
+    ])
+    def test_backwards_translator_follows_backend(self, api_type, reverse_api_type):
         state = MockState()
         cfg = TranslationConfig(
-            target_language="en",
-            translation_api_type="qwen_mt",
+            target_language="ja",
+            secondary_target_language="de",
+            translation_api_type=api_type,
             dashscope_api_key="test-key",
-            proxy_url=None,
+            llm_api_key="test-key",
+            llm_base_url="https://example.test/v1",
+            llm_model="test-model",
+            llm_timeout=7,
+            proxy_url="http://localhost:1234",
+            translation_context_aware=True,
+            terminology_enabled=True,
         )
-        with patch("streaming_translation.api.qwen_mt.OpenAI") as mock_openai, \
-             patch("streaming_translation.api.google_dictionary.aiohttp.ClientSession") as mock_session:
-            mock_openai.return_value = MagicMock()
-            mock_session.return_value = MagicMock()
+        with (
+            patch("streaming_translation.api.qwen_mt.OpenAI"),
+            patch("streaming_translation.api.openrouter.OpenAI"),
+            patch("streaming_translation.api.google_web.GoogleWebTranslatorAPI"),
+            patch("streaming_translation.api.local_llm.LocalTranslationEngine"),
+        ):
             reinitialize_translator(state, cfg)
-        assert state.backwards_translator is not None
-        assert state.backwards_translation_api is not None
+            try:
+                backwards_api = state.backwards_translation_api
+                assert type(backwards_api) is TRANSLATION_API_CLASS_REGISTRY[reverse_api_type]
+                assert state.backwards_translator.translation_api is backwards_api
+                assert state.backwards_translator.context_aware is False
+                assert state.backwards_translator.terminology_manager is None
+
+                if api_type == "local_llm":
+                    assert backwards_api is state.translation_api is state.secondary_translation_api
+                else:
+                    assert backwards_api is not state.translation_api
+                    assert backwards_api is not state.secondary_translation_api
+
+                if reverse_api_type == "openrouter":
+                    assert backwards_api.streaming_mode is False
+                    assert backwards_api.model == cfg.llm_model
+                    assert backwards_api.timeout == cfg.llm_timeout
+                    assert backwards_api._client_mgr.base_url == cfg.llm_base_url
+                    assert backwards_api._client_mgr.proxy_url == cfg.proxy_url
+                    assert backwards_api._client_mgr.api_key == cfg.llm_api_key
+            finally:
+                close_translation_apis(state)
+
+    @pytest.mark.parametrize("api_type", ["openrouter", "openrouter_streaming", "qwen_mt"])
+    def test_cloud_backwards_translation_uses_original_language(self, api_type):
+        from types import SimpleNamespace
+
+        state = MockState()
+        cfg = TranslationConfig(
+            target_language="fr",
+            translation_api_type=api_type,
+            dashscope_api_key="test-key",
+            llm_api_key="test-key",
+            llm_base_url="https://example.test/v1",
+            llm_model="test-model",
+            proxy_url="",
+            terminology_enabled=True,
+        )
+        with (
+            patch("streaming_translation.api.qwen_mt.OpenAI") as dashscope,
+            patch("streaming_translation.api.openrouter.OpenAI") as openai,
+        ):
+            reinitialize_translator(state, cfg)
+            try:
+                client = dashscope.return_value if api_type == "qwen_mt" else openai.return_value
+                request = client.chat.completions.create
+                request.return_value = SimpleNamespace(choices=[
+                    SimpleNamespace(message=SimpleNamespace(content=" Hola ")),
+                ])
+                for _ in range(2):
+                    assert reverse_translation(state.backwards_translator, "Bonjour", "fr", "es") == "Hola"
+                kwargs = request.call_args.kwargs
+                assert request.call_count == 2
+                if api_type == "qwen_mt":
+                    options = kwargs["extra_body"]["translation_options"]
+                    assert (options["source_lang"], options["target_lang"]) == ("fr", "es")
+                    assert "tm_list" not in options
+                else:
+                    assert kwargs.get("stream", False) is False
+                    assert "SPANISH (es)" in kwargs["messages"][0]["content"]
+                    assert kwargs["messages"][-1]["content"] == "Translate this: Bonjour"
+            finally:
+                close_translation_apis(state)
+
+    def test_reinitialize_closes_distinct_old_backends(self):
+        state = MockState()
+        state.translation_api = MagicMock(spec=["close"])
+        state.secondary_translation_api = state.translation_api
+        state.backwards_translation_api = MagicMock(spec=["close_sync", "close"])
+        primary, backwards = state.translation_api, state.backwards_translation_api
+
+        reinitialize_translator(state, TranslationConfig(
+            translation_api_type="google_dictionary", proxy_url="",
+        ))
+        primary.close.assert_called_once_with()
+        backwards.close_sync.assert_called_once_with()
+        backwards.close.assert_not_called()
+        close_translation_apis(state)
 
     def test_streaming_mode_sets_partial(self):
         state = MockState()

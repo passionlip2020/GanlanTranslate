@@ -15,6 +15,9 @@ RESIZE_BORDER = 5                 # 窗口边缘这么宽（逻辑像素）的�
 
 WM_NCCALCSIZE = 0x0083
 WM_NCHITTEST = 0x0084
+WM_STYLECHANGED = 0x007D
+WM_DPICHANGED = 0x02E0
+WM_DWMCOMPOSITIONCHANGED = 0x031E
 HTCAPTION = 2
 HTLEFT, HTRIGHT, HTTOP, HTTOPLEFT, HTTOPRIGHT = 10, 11, 12, 13, 14
 HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT = 15, 16, 17
@@ -24,6 +27,7 @@ WS_THICKFRAME = 0x00040000
 WS_SYSMENU = 0x00080000
 WS_MINIMIZEBOX = 0x00020000
 WS_MAXIMIZEBOX = 0x00010000
+FRAME_STYLE = WS_CAPTION | WS_THICKFRAME | WS_SYSMENU | WS_MINIMIZEBOX | WS_MAXIMIZEBOX
 SWP_FLAGS = 0x0001 | 0x0002 | 0x0004 | 0x0010 | 0x0020  # NOSIZE NOMOVE NOZORDER NOACTIVATE FRAMECHANGED
 SM_CXFRAME, SM_CYFRAME, SM_CXPADDEDBORDER = 32, 33, 92
 ABM_GETSTATE, ABM_GETAUTOHIDEBAREX, ABS_AUTOHIDE = 0x4, 0xB, 0x1
@@ -51,12 +55,19 @@ class _MONITORINFO(ctypes.Structure):
 
 # 自己开一份 DLL 句柄再设 argtypes：ctypes.windll.user32 是全进程共用的，改了会影响别的模块
 _user32 = ctypes.WinDLL("user32")
+_user32.GetWindowLongW.argtypes = [wt.HWND, ctypes.c_int]
 _user32.GetWindowLongW.restype = ctypes.c_long
 _user32.SetWindowLongW.argtypes = [wt.HWND, ctypes.c_int, ctypes.c_long]
 _user32.SetWindowPos.argtypes = [wt.HWND, wt.HWND, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, wt.UINT]
 _user32.MonitorFromWindow.restype = wt.HMONITOR
 _user32.MonitorFromWindow.argtypes = [wt.HWND, wt.DWORD]
 _user32.GetMonitorInfoW.argtypes = [wt.HMONITOR, ctypes.POINTER(_MONITORINFO)]
+_user32.GetWindowRect.argtypes = [wt.HWND, ctypes.POINTER(wt.RECT)]
+_user32.ScreenToClient.argtypes = [wt.HWND, ctypes.POINTER(wt.POINT)]
+_user32.IsZoomed.argtypes = [wt.HWND]
+if hasattr(_user32, "GetDpiForWindow"):
+    _user32.GetDpiForWindow.argtypes = [wt.HWND]
+    _user32.GetDpiForWindow.restype = wt.UINT
 _shell32 = ctypes.WinDLL("shell32")
 _shell32.SHAppBarMessage.restype = ctypes.c_size_t
 _shell32.SHAppBarMessage.argtypes = [wt.DWORD, ctypes.POINTER(_APPBARDATA)]
@@ -67,12 +78,18 @@ def _signed_word(value: int) -> int:
     return value - 0x10000 if value & 0x8000 else value
 
 
+def _window_dpi(hwnd: int) -> int:
+    get_dpi = getattr(_user32, "GetDpiForWindow", None)
+    return get_dpi(hwnd) if get_dpi is not None else 0
+
+
 def _frame_thickness(hwnd: int) -> tuple[int, int]:
     """最大化时系统会把窗口往屏幕外多放这么多（物理像素），客户区要缩回来。"""
-    try:
-        dpi = _user32.GetDpiForWindow(wt.HWND(hwnd))
-        metric = lambda index: _user32.GetSystemMetricsForDpi(index, dpi)  # noqa: E731
-    except AttributeError:
+    dpi = _window_dpi(hwnd)
+    if dpi and hasattr(_user32, "GetSystemMetricsForDpi"):
+        def metric(index):
+            return _user32.GetSystemMetricsForDpi(index, dpi)
+    else:
         metric = _user32.GetSystemMetrics
     padded = metric(SM_CXPADDEDBORDER)
     return metric(SM_CXFRAME) + padded, metric(SM_CYFRAME) + padded
@@ -95,19 +112,25 @@ def _autohide_taskbar_edges(hwnd: int) -> list[int]:
     return edges
 
 
-def enable_native_frame(hwnd: int) -> None:
-    """无边框窗口补回系统样式（贴边吸附、动画、Alt+空格菜单）和阴影。可以重复调用。"""
+def install_frame_style(hwnd: int, *, new_handle: bool) -> bool:
+    """Install native sizing and snap styles. Return whether the frame refreshed."""
     style = _user32.GetWindowLongW(wt.HWND(hwnd), GWL_STYLE)
-    wanted = style | WS_CAPTION | WS_THICKFRAME | WS_SYSMENU | WS_MINIMIZEBOX | WS_MAXIMIZEBOX
+    wanted = style | FRAME_STYLE
     if wanted != style:
         _user32.SetWindowLongW(wt.HWND(hwnd), GWL_STYLE, wanted)
+    if new_handle or wanted != style:
+        _user32.SetWindowPos(wt.HWND(hwnd), None, 0, 0, 0, 0, SWP_FLAGS)
+        return True
+    return False
+
+
+def extend_shadow(hwnd: int) -> None:
     try:
         # 往客户区里伸 1px「玻璃」，系统才会给去掉了边框的窗口画阴影；这 1px 被网页盖住
         margins = _MARGINS(0, 0, 1, 0)
         ctypes.windll.dwmapi.DwmExtendFrameIntoClientArea(wt.HWND(hwnd), ctypes.byref(margins))
     except Exception:
         pass
-    _user32.SetWindowPos(wt.HWND(hwnd), None, 0, 0, 0, 0, SWP_FLAGS)
 
 
 def handle_frame_message(message, device_pixel_ratio: float, is_caption: Callable[[float, float], bool]):
@@ -116,6 +139,9 @@ def handle_frame_message(message, device_pixel_ratio: float, is_caption: Callabl
     is_caption(x, y)：窗口内的逻辑坐标这一点能不能拖动窗口。
     """
     msg = wt.MSG.from_address(int(message))
+    if msg.message == WM_DWMCOMPOSITIONCHANGED:
+        extend_shadow(msg.hWnd)
+        return None
     if msg.message == WM_NCCALCSIZE:
         if not msg.wParam:
             return None
@@ -141,14 +167,17 @@ def handle_frame_message(message, device_pixel_ratio: float, is_caption: Callabl
 
     if msg.message == WM_NCHITTEST:
         window_rect = wt.RECT()
-        _user32.GetWindowRect(msg.hWnd, ctypes.byref(window_rect))
-        x = _signed_word(msg.lParam) - window_rect.left
-        y = _signed_word(msg.lParam >> 16) - window_rect.top
+        if not _user32.GetWindowRect(msg.hWnd, ctypes.byref(window_rect)):
+            return None
+        point = wt.POINT(_signed_word(msg.lParam), _signed_word(msg.lParam >> 16))
+        x = point.x - window_rect.left
+        y = point.y - window_rect.top
         width = window_rect.right - window_rect.left
         height = window_rect.bottom - window_rect.top
         if not (0 <= x < width and 0 <= y < height):
             return None
-        dpr = device_pixel_ratio or 1.0
+        dpi = _window_dpi(msg.hWnd)
+        dpr = dpi / 96 if dpi else (device_pixel_ratio or 1.0)
 
         if not _user32.IsZoomed(msg.hWnd):
             border = max(1, round(RESIZE_BORDER * dpr))
@@ -172,6 +201,6 @@ def handle_frame_message(message, device_pixel_ratio: float, is_caption: Callabl
                 return HTBOTTOM
 
         # 系统当标题栏处理：拖动、拖到屏幕边吸附、双击最大化、右键窗口菜单
-        if is_caption(x / dpr, y / dpr):
+        if _user32.ScreenToClient(msg.hWnd, ctypes.byref(point)) and is_caption(point.x / dpr, point.y / dpr):
             return HTCAPTION
     return None

@@ -20,7 +20,7 @@ from vr_overlay.main import OverlayApp, wrist_transform
 from vr_overlay.settings import LIMITS, Settings
 from vr_overlay.spatial_capture import CapturePlane
 from vr_overlay.spatial_input import HANDS, HandInput, InputFrame, SteamVRInput
-from vr_overlay.spatial_overlay import SpatialResult
+from vr_overlay.spatial_overlay import ReaderState, SpatialResult
 from vr_overlay.strings import STRINGS
 from vr_overlay.unified_overlay import UnifiedOverlay, axis_rotation
 
@@ -459,7 +459,8 @@ def test_raw_upload_keeps_opaque_keyboard_texture_cached_while_aiming(rig):
     assert len(uploads()) == 4
 
 
-def test_d3d_fallback_invalidates_keyboard_and_spatial_surfaces(rig, tmp_path):
+@pytest.mark.parametrize('reader', [False, True])
+def test_d3d_fallback_invalidates_keyboard_and_spatial_surfaces(rig, tmp_path, reader):
     h = Harness(tmp_path)
     spatial = h.controller
     app = make_app(rig, spatial)
@@ -473,11 +474,18 @@ def test_d3d_fallback_invalidates_keyboard_and_spatial_surfaces(rig, tmp_path):
         spatial.result.detached = True
         x, y, _ = spatial.result.plane.local_to_world(spatial.result.blocks[0][0].mean(axis=0))
         spatial._pin_result()
+        if reader:
+            spatial._reader = ReaderState(spatial.pinned_results[0])
         h.step(1.0, left=(x, y, -0.4))
+        h.step(1.17, left=(x, y, -0.4))
         rig.step(0.1, left=aim(k, 'a'), right=aim(k, 'k'))
         surfaces = (k.surface, *k.cursors.values(), spatial.cursor_surface, spatial.tooltip_surface,
                     spatial.pinned_surfaces[0])
         assert all(s._image_key is not None for s in surfaces)
+        for surface in surfaces:
+            ov = surface.overlay
+            ov.setOverlayInputMethod.assert_any_call(surface.handle, openvr.VROverlayInputMethod_None)
+            ov.setOverlayFlag.assert_any_call(surface.handle, openvr.VROverlayFlags_MakeOverlaysInteractiveIfVisible, False)
         assert app._upload(k.surface.handle, art.cursor_image('left'))
         assert app._d3d is None
         assert all(s._image_key is None for s in surfaces)
@@ -533,7 +541,8 @@ def test_spatial_capture_hides_keyboard_and_both_cursors_until_eye_capture(tmp_p
 @pytest.mark.parametrize('winner, keyboard_z, result_z', [
     ('unified', -0.07, -0.11), ('keyboard', 0.03, 0.01), ('result', 0.03, 0.08),
 ])
-def test_nearest_of_three_visible_surfaces_gets_each_hand(tmp_path, winner, keyboard_z, result_z):
+@pytest.mark.parametrize('reader', [False, True])
+def test_nearest_of_three_visible_surfaces_gets_each_hand(tmp_path, winner, keyboard_z, result_z, reader, monkeypatch):
     h = Harness(tmp_path)
     h.settings.set_many({'mount': 'space', 'keyboard_lang': 'en'})
     world, dispatch, _ = make_unified(h.settings, h.overlay)
@@ -553,6 +562,10 @@ def test_nearest_of_three_visible_surfaces_gets_each_hand(tmp_path, winner, keyb
         k.frame()
         result_plane = CapturePlane(pose(*point) @ pose(z=result_z), 0.11, 0.11)
         spatial.result = SpatialResult(1, result_plane, (), result_plane.transform.copy())
+        if reader:
+            spatial.result.transform = pose(x=2)
+            spatial._reader = ReaderState(spatial.result)
+            monkeypatch.setattr(spatial, '_reader_plane', lambda head: result_plane)
         spatial.step(blank, 0, unified=world, keyboard=k)
         # The left hand independently types just below the unified panel.
         for now, trigger in ((0.1, False), (0.2, True), (0.3, False)):
@@ -571,7 +584,8 @@ def test_nearest_of_three_visible_surfaces_gets_each_hand(tmp_path, winner, keyb
         spatial.close()
 
 
-def test_keyboard_poke_takes_priority_over_closer_spatial_result(tmp_path):
+@pytest.mark.parametrize('reader', [False, True])
+def test_keyboard_poke_takes_priority_over_closer_spatial_result(tmp_path, reader, monkeypatch):
     h = Harness(tmp_path)
     h.settings.set('keyboard_lang', 'en')
     rig = KeyboardRig(h.settings, h.overlay)
@@ -582,6 +596,10 @@ def test_keyboard_poke_takes_priority_over_closer_spatial_result(tmp_path):
         transform[:3, 3] = k.plane.local_to_world(center(k._view.keys['a'].box)) + transform[:3, 2] * 0.0465
         plane = CapturePlane(transform, 0.08, 0.08)
         spatial.result = SpatialResult(1, plane, (), transform)
+        if reader:
+            spatial.result.transform = pose(x=2)
+            spatial._reader = ReaderState(spatial.result)
+            monkeypatch.setattr(spatial, '_reader_plane', lambda head: plane)
         spatial.step(InputFrame(pose()), 0, keyboard=k)
         for now, depth in ((0.1, 0.03), (0.2, 0.002)):
             frame = InputFrame(pose(), {'left': aim(k, 'a', tip_depth=depth)})

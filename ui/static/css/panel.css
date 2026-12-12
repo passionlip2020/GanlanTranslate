@@ -40,6 +40,8 @@ button:disabled { opacity: .45; cursor: default; }
 .subtitle-section { --section-accent: var(--green-600); flex: 1; min-height: 0; padding: 8px 13px; overflow: auto; scrollbar-width: thin; }
 #others-section { --section-accent: var(--sky); display: flex; flex-direction: column; border-bottom: 1px solid var(--line); }
 .subtitle-section > header { flex-wrap: wrap; margin-bottom: 5px; }
+.self-mode-controls { display: flex; gap: 4px; }
+.self-mode-controls button { padding: 1px 4px; font-size: 10px; white-space: nowrap; }
 .subtitle-section h2 { margin: 0; padding-left: 7px; border-left: 3px solid var(--section-accent); color: var(--ink); font-size: 12px; line-height: 1.2; }
 #self-section.showing-pending { --section-accent: var(--amber); }
 .quick-lang-bar { margin-left: auto; gap: 3px; }

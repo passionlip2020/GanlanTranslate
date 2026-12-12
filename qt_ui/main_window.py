@@ -11,9 +11,10 @@ from __future__ import annotations
 import json
 import os
 import sys
+import time
 from typing import Callable, Optional
 
-from PySide6.QtCore import QEvent, QFile, QIODevice, QObject, QPoint, QPointF, QRectF, QStandardPaths, QUrl, Qt, QTimer, Slot
+from PySide6.QtCore import QEvent, QFile, QIODevice, QObject, QPointF, QRectF, QStandardPaths, QUrl, Qt, QTimer, Signal, Slot
 from PySide6.QtGui import QColor, QCloseEvent, QDesktopServices, QIcon
 from PySide6.QtWidgets import QFileDialog, QMainWindow, QVBoxLayout, QWidget
 
@@ -26,9 +27,16 @@ except ImportError as exc:  # pragma: no cover
 
 FRAMELESS = sys.platform == "win32"
 if FRAMELESS:
-    from qt_ui.window_frame import enable_native_frame, handle_frame_message
+    from qt_ui.window_frame import (
+        GWL_STYLE, WM_DPICHANGED, WM_STYLECHANGED, extend_shadow, handle_frame_message, install_frame_style,
+    )
 
 DEFAULT_UI_URL = "http://127.0.0.1:5001/"
+_RECOVERY_DELAYS_MS = (1200, 2500, 5000)
+_RECOVERY_STABLE_SECONDS = 30
+_FREEZE_DELAY_MS = 500
+_DISCARD_DELAY_MS = 15 * 60 * 1000
+_LIFECYCLE = QWebEnginePage.LifecycleState
 
 # 网页还没告诉我们之前（还在加载），最上面这么高（逻辑像素）一条先当拖动区
 DEFAULT_DRAG_HEIGHT = 46
@@ -143,6 +151,8 @@ def _qwebchannel_script() -> Optional[QWebEngineScript]:
 class _WindowBridge(QObject):
     """网页里的 window-chrome.js 通过 QWebChannel 调这些。"""
 
+    stateChanged = Signal(str)
+
     def __init__(self, window: "MainWindow"):
         super().__init__(window)
         self._window = window
@@ -162,6 +172,10 @@ class _WindowBridge(QObject):
     @Slot(str)
     def setDragRegion(self, payload: str) -> None:  # noqa: N802
         self._window.set_drag_region(payload)
+
+    @Slot(int, bool, bool)
+    def reportFreezeReadiness(self, token: int, has_draft: bool, has_pending: bool) -> None:  # noqa: N802
+        self._window.report_freeze_readiness(token, has_draft, has_pending)
 
     @Slot(result=str)
     def state(self) -> str:
@@ -187,6 +201,27 @@ class MainWindow(QMainWindow):
         self._drag_height = float(DEFAULT_DRAG_HEIGHT)
         self._drag_holes: list[QRectF] = []
         self.view: Optional[QWebEngineView] = None
+        self._frame_hwnd = 0
+        self._hotkey_hwnd = 0
+        self._desktop_hotkey_id = 0x474C
+        self._desktop_hotkey = None
+        self._last_chrome_state = None
+        self._recovery_attempts = 0
+        self._loaded_at = None
+        self._retry_on_show = False
+        self._hide_token = 0
+        self._discard_ready = False
+
+        self._frame_timer = QTimer(self, singleShot=True)
+        self._frame_timer.timeout.connect(self._sync_native_frame)
+        self._repaint_timer = QTimer(self, singleShot=True)
+        self._repaint_timer.timeout.connect(self._update_view)
+        self._recovery_timer = QTimer(self, singleShot=True)
+        self._recovery_timer.timeout.connect(self._retry_load)
+        self._freeze_timer = QTimer(self, singleShot=True)
+        self._freeze_timer.timeout.connect(self._freeze_page)
+        self._discard_timer = QTimer(self, singleShot=True)
+        self._discard_timer.timeout.connect(self._discard_page)
 
         self.setWindowTitle(_app_title())
         self.resize(960, 680)
@@ -211,14 +246,13 @@ class MainWindow(QMainWindow):
         # QtWebEngine 默认把网页里的下载直接丢掉（导出预设会显示成功但没有文件），这里接住
         profile.downloadRequested.connect(self._on_download_requested)
         page = _QuietPage(profile, self.view)
-        if FRAMELESS:
-            self._bridge = _WindowBridge(self)
-            self._channel = QWebChannel(page)
-            self._channel.registerObject("ganlanWindow", self._bridge)
-            page.setWebChannel(self._channel)
-            script = _qwebchannel_script()
-            if script is not None:
-                page.scripts().insert(script)
+        self._bridge = _WindowBridge(self)
+        self._channel = QWebChannel(page)
+        self._channel.registerObject("ganlanWindow", self._bridge)
+        page.setWebChannel(self._channel)
+        script = _qwebchannel_script()
+        if script is not None:
+            page.scripts().insert(script)
         page.setBackgroundColor(QColor("#FBFCFA"))
         self.view.setPage(page)
 
@@ -233,29 +267,27 @@ class MainWindow(QMainWindow):
         layout.addWidget(self.view)
         self.setCentralWidget(central)
 
-        self.view.loadStarted.connect(self._reset_drag_region)
+        self.view.loadStarted.connect(self._on_load_started)
         self.view.loadFinished.connect(self._on_load_finished)
+        page.renderProcessTerminated.connect(self._schedule_recovery)
         self.view.setUrl(QUrl(self._url))
 
         if FRAMELESS:
-            enable_native_frame(int(self.winId()))
+            self.winId()
+            self._sync_native_frame()
 
-        self._hotkey_registered = False
-        self._desktop_hotkey_id = 0x474C
         try:
             import config as _app_config
             self.register_desktop_hotkey(getattr(_app_config, "DESKTOP_SNIP_HOTKEY", "Alt+Shift+Q"))
         except Exception:
             pass
 
-        # 若首屏未就绪，短延迟再试一次
-        QTimer.singleShot(2500, self._ensure_loaded)
-
     def register_desktop_hotkey(self, hotkey: str) -> bool:
         """注册桌面拉框截屏翻译全局热键（Win32 RegisterHotKey，无需额外钩子库）。"""
         if sys.platform != "win32":
             return False
         self.unregister_desktop_hotkey()
+        self._desktop_hotkey = hotkey
         try:
             import ctypes
             from desktop_snip import resolve_hotkey
@@ -263,21 +295,44 @@ class MainWindow(QMainWindow):
             mods, vk = resolve_hotkey(hotkey)
             hwnd = int(self.winId())
             if ctypes.windll.user32.RegisterHotKey(hwnd, self._desktop_hotkey_id, mods, vk):
-                self._hotkey_registered = True
+                self._hotkey_hwnd = hwnd
                 return True
         except Exception as exc:
             print(f"[desktop-snip] 注册全局热键 {hotkey!r} 失败: {exc!r}")
         return False
 
     def unregister_desktop_hotkey(self) -> None:
-        if sys.platform != "win32" or not getattr(self, "_hotkey_registered", False):
+        if sys.platform != "win32" or not self._hotkey_hwnd:
             return
         try:
             import ctypes
-            ctypes.windll.user32.UnregisterHotKey(int(self.winId()), self._desktop_hotkey_id)
+            ctypes.windll.user32.UnregisterHotKey(self._hotkey_hwnd, self._desktop_hotkey_id)
         except Exception:
             pass
-        self._hotkey_registered = False
+        self._hotkey_hwnd = 0
+
+    def _sync_native_frame(self) -> None:
+        hwnd = int(self.internalWinId() or 0)
+        if not hwnd or self._quit_requested:
+            return
+        new_handle = self._frame_hwnd != hwnd
+        self._frame_hwnd = hwnd
+        if install_frame_style(hwnd, new_handle=new_handle):
+            extend_shadow(hwnd)
+        if new_handle and self._desktop_hotkey and self._hotkey_hwnd != hwnd:
+            self.register_desktop_hotkey(self._desktop_hotkey)
+
+    def event(self, event):  # noqa: N802
+        result = super().event(event)
+        kind = event.type()
+        if FRAMELESS and kind == QEvent.Type.WinIdChange and hasattr(self, "_frame_timer"):
+            if not self.internalWinId():
+                self._frame_hwnd = 0
+                self.unregister_desktop_hotkey()
+            self._frame_timer.start(0)
+        elif kind == QEvent.Type.DevicePixelRatioChange and hasattr(self, "_repaint_timer"):
+            self._queue_view_update()
+        return result
 
     # --- 无标题栏与全局热键 -------------------------------------------------
     def nativeEvent(self, event_type, message):  # noqa: N802
@@ -287,6 +342,11 @@ class MainWindow(QMainWindow):
                 from ctypes import wintypes
 
                 msg = wintypes.MSG.from_address(int(message))
+                if FRAMELESS and not self._quit_requested:
+                    if msg.message == WM_STYLECHANGED and wintypes.LONG(msg.wParam).value == GWL_STYLE:
+                        self._frame_timer.start(0)
+                    elif msg.message == WM_DPICHANGED:
+                        self._queue_view_update()
                 if msg.message == 0x0312 and int(msg.wParam) == self._desktop_hotkey_id:
                     import config as _app_config
                     if bool(getattr(_app_config, "SCREENSHOT_TRANSLATION_ENABLED", True)):
@@ -302,19 +362,28 @@ class MainWindow(QMainWindow):
         return super().nativeEvent(event_type, message)
 
     def showEvent(self, event) -> None:  # noqa: N802
+        if not self.isMinimized():
+            self._activate_page()
         super().showEvent(event)
-        if FRAMELESS:
-            enable_native_frame(int(self.winId()))
+        self._push_chrome_state()
+
+    def hideEvent(self, event) -> None:  # noqa: N802
+        super().hideEvent(event)
+        self._push_chrome_state()
 
     def changeEvent(self, event) -> None:  # noqa: N802
+        if event.type() == QEvent.Type.WindowStateChange and self._displayed(self.chrome_state()):
+            self._activate_page()
         super().changeEvent(event)
-        if not FRAMELESS or self.view is None:
-            return
-        if event.type() == QEvent.Type.WindowStateChange:
-            self._sync_frame_border()
+        if event.type() in (QEvent.Type.WindowStateChange, QEvent.Type.ActivationChange):
             self._push_chrome_state()
-        elif event.type() == QEvent.Type.ActivationChange:
-            self._push_chrome_state()
+
+    def restore_from_tray(self) -> None:
+        self._activate_page()
+        if self.isMinimized():
+            self.showNormal()
+        else:
+            self.show()
 
     def toggle_maximized(self) -> None:
         if self.isMaximized():
@@ -323,7 +392,11 @@ class MainWindow(QMainWindow):
             self.showMaximized()
 
     def chrome_state(self) -> dict:
-        return {"maximized": self.isMaximized(), "active": self.isActiveWindow()}
+        return {
+            "maximized": self.isMaximized(), "active": self.isActiveWindow(),
+            "visible": self.isVisible() and not self._quit_requested,
+            "minimized": self.isMinimized(), "frameless": FRAMELESS, "hideToken": self._hide_token,
+        }
 
     def set_drag_region(self, payload: str) -> None:
         """网页报来的拖动区：{"height": 32, "holes": [[x, y, w, h], ...]}（网页坐标，= 网页控件里的逻辑像素）。"""
@@ -343,17 +416,82 @@ class MainWindow(QMainWindow):
     def _is_drag_point(self, x: float, y: float) -> bool:
         if self.view is None:
             return False
-        point = self.view.mapFrom(self, QPoint(int(x), int(y)))
-        if not self.view.rect().contains(point) or point.y() >= self._drag_height:
+        point = self.view.mapFrom(self, QPointF(x, y))
+        if not QRectF(self.view.rect()).contains(point) or point.y() >= self._drag_height:
             return False
-        local = QPointF(point)
-        return not any(hole.contains(local) for hole in self._drag_holes)
+        return not any(hole.contains(point) for hole in self._drag_holes)
+
+    @staticmethod
+    def _displayed(state: dict) -> bool:
+        return state["visible"] and not state["minimized"]
 
     def _push_chrome_state(self) -> None:
-        state = json.dumps(self.chrome_state())
-        self.view.page().runJavaScript(
-            f"window.ganlanWindowChrome && window.ganlanWindowChrome.setState({state});"
-        )
+        if self.view is None or not hasattr(self, "_bridge"):
+            return
+        state = self.chrome_state()
+        previous = self._last_chrome_state
+        if state == previous:
+            return
+        displayed = self._displayed(state)
+        display_changed = previous is None or displayed != self._displayed(previous)
+        if display_changed and not displayed:
+            self._hide_token += 1
+            self._discard_ready = False
+            state["hideToken"] = self._hide_token
+        self._last_chrome_state = state
+        self._bridge.stateChanged.emit(json.dumps(state))
+        if displayed:
+            if display_changed:
+                self.view.page().setVisible(True)
+                self._queue_view_update()
+        else:
+            self._repaint_timer.stop()
+            if display_changed and not self._quit_requested:
+                self.view.page().setVisible(False)
+                self._freeze_timer.start(_FREEZE_DELAY_MS)
+
+    def _activate_page(self) -> None:
+        self._freeze_timer.stop()
+        self._discard_timer.stop()
+        self._discard_ready = False
+        if self.view is None or self._quit_requested:
+            return
+        page = self.view.page()
+        if page.lifecycleState() != _LIFECYCLE.Active:
+            page.setLifecycleState(_LIFECYCLE.Active)
+        if self._retry_on_show:
+            self._retry_on_show = False
+            self._recovery_timer.start(0)
+
+    def _freeze_page(self) -> None:
+        if self.view is None or self._quit_requested or self._displayed(self.chrome_state()):
+            return
+        page = self.view.page()
+        page.setVisible(False)
+        if page.lifecycleState() == _LIFECYCLE.Active:
+            page.setLifecycleState(_LIFECYCLE.Frozen)
+        if page.lifecycleState() == _LIFECYCLE.Frozen:
+            self._discard_timer.start(_DISCARD_DELAY_MS)
+
+    def report_freeze_readiness(self, token: int, has_draft: bool, has_pending: bool) -> None:
+        if token == self._hide_token and not self._displayed(self.chrome_state()):
+            self._discard_ready = not has_draft and not has_pending
+
+    def _discard_page(self) -> None:
+        if (not self._discard_ready or self._quit_requested or self.view is None
+                or self._displayed(self.chrome_state())):
+            return
+        page = self.view.page()
+        if page.lifecycleState() == _LIFECYCLE.Frozen and page.recommendedState() == _LIFECYCLE.Discarded:
+            page.setLifecycleState(_LIFECYCLE.Discarded)
+
+    def _queue_view_update(self) -> None:
+        if self.view is not None and self._displayed(self.chrome_state()):
+            self._repaint_timer.start(0)
+
+    def _update_view(self) -> None:
+        if self.view is not None and self._displayed(self.chrome_state()):
+            self.view.update()
 
     def _sync_frame_border(self) -> None:
         """网页铺满整个窗口，四周不留边。
@@ -380,19 +518,38 @@ class MainWindow(QMainWindow):
         if os.path.exists(icon_path):
             self.setWindowIcon(QIcon(icon_path))
 
+    def _on_load_started(self) -> None:
+        self._hide_token += 1
+        self._discard_ready = False
+        self._reset_drag_region()
+        self._push_chrome_state()
+
     def _on_load_finished(self, ok: bool) -> None:
-        if ok:
-            # 去掉页面默认外边距感；内容已是杂志满幅
+        if not ok:
+            self._schedule_recovery()
+        elif self.view is not None and not self._quit_requested:
+            self._recovery_timer.stop()
+            self._loaded_at = time.monotonic()
             self.view.page().runJavaScript(
                 "document.documentElement.style.overflowY='auto';"
                 "document.body && (document.body.style.margin='0');"
             )
-            self.setStyleSheet("QMainWindow { background: #FBFCFA; }")
-        else:
-            QTimer.singleShot(1200, lambda: self.view.setUrl(QUrl(self._url)))
 
-    def _ensure_loaded(self) -> None:
-        if self.view.url().toString() in ("", "about:blank"):
+    def _schedule_recovery(self, *_args) -> None:
+        if self._quit_requested or self.view is None or self._recovery_timer.isActive():
+            return
+        if self._loaded_at is not None and time.monotonic() - self._loaded_at >= _RECOVERY_STABLE_SECONDS:
+            self._recovery_attempts = 0
+        self._loaded_at = None
+        if self._recovery_attempts < len(_RECOVERY_DELAYS_MS):
+            self._recovery_timer.start(_RECOVERY_DELAYS_MS[self._recovery_attempts])
+
+    def _retry_load(self) -> None:
+        if self.view is not None and not self._quit_requested:
+            if self.view.page().lifecycleState() != _LIFECYCLE.Active:
+                self._retry_on_show = True
+                return
+            self._recovery_attempts += 1
             self.view.setUrl(QUrl(self._url))
 
     def closeEvent(self, event: QCloseEvent) -> None:
@@ -419,8 +576,15 @@ class MainWindow(QMainWindow):
         """退出前销毁网页（页面是 view 的子对象，一起删），profile 要等页面没了再删。"""
         self._quit_requested = True
         self.unregister_desktop_hotkey()
+        self._recovery_timer.stop()
+        self._frame_timer.stop()
+        self._freeze_timer.stop()
+        self._discard_timer.stop()
         self.hide()
-        self.view.deleteLater()
+        self._repaint_timer.stop()
+        if self.view is not None:
+            self.view.deleteLater()
+            self.view = None
 
 
 def load_app_icon() -> QIcon:

@@ -19,6 +19,7 @@ import urllib.request
 from typing import Optional
 
 from shared.draft_edit import edit_source
+from .settings import APPLIED_RESET_VERSION, OVERLAY_RESET_VERSION, reset_version
 
 APP_VERSION = '1.1.3'
 
@@ -136,6 +137,9 @@ class MainLink:
         self.last_spatial_ocr_provider: str | None = None
         self._commands: list = []     # 主程序推来的命令（比如语音控制「左手显示屏幕」），主循环取走执行
         self._command_seq = 0
+        self._reset_version = 0
+        self._ready = False
+        self._applied_reset_version = 0
         self._stop = threading.Event()
         self._sock = self._bind_udp()
         self._spatial = SpatialTranslationLink(self.request)
@@ -168,6 +172,15 @@ class MainLink:
             self._sock.close()
         except OSError:
             pass
+
+    def set_ready(self, applied_reset_version):
+        with self._lock:
+            self._ready = True
+            self._applied_reset_version = applied_reset_version
+
+    def acknowledge_reset(self, version):
+        with self._lock:
+            self._applied_reset_version = max(self._applied_reset_version, version)
 
     # ---------- 状态 ----------
 
@@ -227,12 +240,12 @@ class MainLink:
                 continue
             if not isinstance(payload, dict):
                 continue
-            self._take_commands(payload.get('commands'))
-            payload = {k: v for k, v in payload.items() if k != 'commands'}
             self._complete_pending_payload(payload)
             self._receive_payload(payload)
 
     def _receive_payload(self, payload):
+        commands = payload.pop('commands', None)
+        generation = reset_version(payload.pop(OVERLAY_RESET_VERSION, 0))
         action_at = payload.pop('self_action_at', 0)
         with self._lock:
             if action_at < self._self_action_at or self._inflight_cursor_edit is not None:
@@ -252,6 +265,7 @@ class MainLink:
                 self.display_mode = payload['display_mode']
             if self._update_vr_enabled(payload) or changed:
                 self.version += 1
+        self._take_commands(commands, generation)
 
     def _update_vr_enabled(self, data):
         """Called with _lock held. A late UDP packet can predate the latest hello."""
@@ -284,10 +298,17 @@ class MainLink:
             own.update(pending=full['pending'], pending_correction=full.get('pending_correction') or {})
             own.pop('pending_http', None)
 
-    def _take_commands(self, commands) -> None:
-        if not isinstance(commands, list):
-            return
+    def _take_commands(self, commands, generation=0) -> None:
         with self._lock:
+            current = getattr(self, '_reset_version', 0)
+            if generation < current:
+                return
+            if generation > current:
+                self._reset_version = generation
+                self._command_seq = 0
+                self._commands = [{'kind': 'reset_overlay_position', OVERLAY_RESET_VERSION: generation}]
+            if not isinstance(commands, list):
+                return
             for command in commands:
                 if not isinstance(command, dict):
                     continue
@@ -297,7 +318,7 @@ class MainLink:
                     continue
                 if seq > self._command_seq:
                     self._command_seq = seq
-                    self._commands.append(command)
+                    self._commands.append(dict(command, overlay_reset_version=generation))
 
     def pop_commands(self) -> list:
         with self._lock:
@@ -307,8 +328,12 @@ class MainLink:
     def _hello_loop(self) -> None:
         while not self._stop.is_set():
             was_connected, was_mode = self.connected, self.display_mode
-            ok, data = self.request('/api/vr/hello', {'version': APP_VERSION, 'udp_port': self.udp_port},
-                                    timeout=2.0)
+            with self._lock:
+                body = {
+                    'version': APP_VERSION, 'udp_port': self.udp_port, 'ready': self._ready,
+                    APPLIED_RESET_VERSION: self._applied_reset_version,
+                }
+            ok, data = self.request('/api/vr/hello', body, timeout=2.0)
             with self._lock:
                 enabled_changed = False
                 if ok:
@@ -317,6 +342,8 @@ class MainLink:
                     enabled_changed = self._update_vr_enabled(data)
                 if enabled_changed or was_connected != self.connected or was_mode != self.display_mode:
                     self.version += 1
+            if ok:
+                self._take_commands(None, reset_version(data.get(OVERLAY_RESET_VERSION)))
             self._stop.wait(2.0)
 
     def _self_action_loop(self) -> None:
@@ -394,6 +421,8 @@ class MainLink:
             self.payload['sync_vrc_mic_state'] = response.get('sync_vrc_mic_state', body['sync_vrc_mic_state'])
         elif key == 'self-confirm-mode':
             self.payload['self_confirm_mode'] = response.get('self_confirm_mode', body['enabled'])
+        elif key == 'reverse-translation-mode':
+            self.payload['reverse_translation_enabled'] = response.get('enabled', body['enabled'])
         elif key.startswith('lang:'):
             mode = key.split(':', 1)[1]
             self.payload[mode] = dict(self.payload.get(mode) or {},
@@ -417,6 +446,9 @@ class MainLink:
 
     def self_confirm_mode(self, enabled):
         self.submit('self-confirm-mode', '/api/self-confirm/mode', {'enabled': enabled}, fast=True)
+
+    def reverse_translation_mode(self, enabled):
+        self.submit('reverse-translation-mode', '/api/reverse-translation/mode', {'enabled': enabled}, fast=True)
 
     def set_toggles(self, /, **toggles) -> None:
         if toggles:

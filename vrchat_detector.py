@@ -11,7 +11,9 @@
 """
 from __future__ import annotations
 
+import atexit
 import json
+import logging
 import os
 import re
 import subprocess
@@ -21,6 +23,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Optional
 
+
+logger = logging.getLogger(__name__)
 
 VRCHAT_PROCESS_NAMES = ("VRChat.exe", "vrchat.exe")
 # VRChat 进程可执行路径中常含的关键词（用于在任务列表中匹配）
@@ -104,36 +108,73 @@ class _VRChatOSCQueryLocator:
 
     def __init__(self) -> None:
         self._lock = threading.Lock()
+        self._lifecycle_lock = threading.Lock()
         self._zc = None
         self._browser = None
         self._ports: dict[str, int] = {}
         self._found = threading.Event()
 
     def _ensure_browser(self) -> None:
-        with self._lock:
+        with self._lifecycle_lock:
             if self._browser is not None:
                 return
             from zeroconf import ServiceBrowser, Zeroconf
 
-            self._zc = Zeroconf()
-            self._browser = ServiceBrowser(self._zc, OSCQUERY_SERVICE_TYPE, self)
+            zc = Zeroconf()
+            with self._lock:
+                self._zc = zc
+            try:
+                self._browser = ServiceBrowser(zc, OSCQUERY_SERVICE_TYPE, self)
+            except BaseException:
+                self._close_locked()
+                raise
+
+    def close(self) -> None:
+        with self._lifecycle_lock:
+            self._close_locked()
+
+    def _close_locked(self) -> None:
+        with self._lock:
+            zc, self._zc = self._zc, None
+            browser, self._browser = self._browser, None
+            self._ports.clear()
+            self._found.set()
+            self._found = threading.Event()
+        try:
+            if browser is not None:
+                browser.cancel()
+        except Exception:
+            logger.exception("Failed to cancel the VRChat OSCQuery browser")
+        finally:
+            if zc is not None:
+                try:
+                    zc.close()
+                except Exception:
+                    logger.exception("Failed to close VRChat Zeroconf")
 
     # ServiceBrowser 回调（在 zeroconf 线程里执行）
     def add_service(self, zc, type_, name) -> None:
         if not name.lower().startswith(VRCHAT_SERVICE_PREFIX):
             return
-        info = zc.get_service_info(type_, name, timeout=2000)
+        try:
+            info = zc.get_service_info(type_, name, timeout=2000)
+        except Exception:
+            logger.debug("VRChat OSCQuery service lookup failed", exc_info=True)
+            return
         if info is None or not info.port:
             return
         with self._lock:
-            self._ports[name] = int(info.port)
-        self._found.set()
+            if zc is self._zc:
+                self._ports[name] = int(info.port)
+                self._found.set()
 
     def update_service(self, zc, type_, name) -> None:
         self.add_service(zc, type_, name)
 
     def remove_service(self, zc, type_, name) -> None:
         with self._lock:
+            if zc is not self._zc:
+                return
             self._ports.pop(name, None)
             if not self._ports:
                 self._found.clear()
@@ -148,13 +189,24 @@ class _VRChatOSCQueryLocator:
 
     def ports(self, wait: float) -> list[int]:
         self._ensure_browser()
-        if wait > 0:
-            self._found.wait(wait)
         with self._lock:
-            return list(self._ports.values())
+            zc, found = self._zc, self._found
+        if zc is None:
+            return []
+        if wait > 0:
+            found.wait(wait)
+        with self._lock:
+            return list(self._ports.values()) if zc is self._zc else []
 
 
 _locator = _VRChatOSCQueryLocator()
+
+
+def close_detector() -> None:
+    _locator.close()
+
+
+atexit.register(close_detector)
 
 
 def query_vrchat_mute_self(wait: float = 2.0, timeout: float = 1.0) -> Optional[bool]:

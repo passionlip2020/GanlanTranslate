@@ -4,10 +4,12 @@
 
 Flask 在后台线程提供 API 和网页；主界面是 PySide6 窗口（QtWebEngine 打开同一个网页）+ 托盘。
 """
-import sys
 import os
+import sys
 import threading
 import time
+
+os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")
 
 # 安装版是无控制台的窗口程序（不会再有一点 × 就杀掉整个程序的黑色控制台），
 # 这时 sys.stdout/stderr 是 None；换成空设备，输出照样进 log_buffer（网页日志）。
@@ -28,6 +30,13 @@ def _exit_process(code):
     if runtime is not None:
         runtime.close()
     os._exit(code)
+
+
+def _finish_shutdown(code):
+    web = sys.modules.get("ui.app")
+    if web is not None:
+        web.shutdown_ui_runtime()
+    _exit_process(code)
 
 
 def _quit_process():
@@ -55,7 +64,7 @@ def _quit_process():
             asked = False
         if asked:
             time.sleep(8.0)   # 正常情况 1~2 秒内主线程就退出了，走不到下面
-        _exit_process(0)
+        _finish_shutdown(0)
 
     threading.Thread(target=_do_quit, name="ganlan-quit", daemon=True).start()
 
@@ -234,7 +243,7 @@ def _run_desktop_ui_mode():
             release_single_instance()
         except Exception:
             pass
-    _exit_process(exit_code or 0)
+    _finish_shutdown(exit_code or 0)
 
 
 def _self_check():

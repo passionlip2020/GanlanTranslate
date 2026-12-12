@@ -1,10 +1,90 @@
 // API基础URL
 const API_BASE = '/api';
 
+// Qt and the browser can deliver visibility changes in either order.
+const pageVisibility = (() => {
+    let qtState = window.qt?.webChannelTransport ? null : { visible: true };
+    const listeners = new Set();
+    const isVisible = () => !document.hidden && !!qtState?.visible && !qtState.minimized;
+    const sync = () => listeners.forEach(listener => listener(isVisible()));
+    document.addEventListener('visibilitychange', sync);
+    return {
+        isVisible,
+        setQtState(state) {
+            qtState = state;
+            sync();
+        },
+        subscribe(listener) {
+            listeners.add(listener);
+            listener(isVisible());
+        },
+    };
+})();
+window.ganlanPageVisibility = pageVisibility;
+
+function visiblePoll(run, interval, { enabled = () => true, onPause = () => {} } = {}) {
+    let active = false;
+    let timer = null;
+    let request = null;
+    let immediate = false;
+
+    function schedule(delay) {
+        if (active && !request && timer === null) timer = setTimeout(tick, delay);
+    }
+
+    async function tick() {
+        timer = null;
+        if (!active) return;
+        immediate = false;
+        request = new AbortController();
+        try {
+            await run(request.signal);
+        } catch (error) {
+            if (!request.signal.aborted) console.warn(error);
+        } finally {
+            request = null;
+            schedule(immediate ? 0 : interval);
+        }
+    }
+
+    function sync() {
+        const next = pageVisibility.isVisible() && !!enabled();
+        if (next === active) return;
+        active = next;
+        if (active) {
+            immediate = true;
+            schedule(0);
+        } else {
+            clearTimeout(timer);
+            timer = null;
+            request?.abort();
+            onPause();
+        }
+    }
+
+    pageVisibility.subscribe(sync);
+    return {
+        sync,
+        refresh() {
+            sync();
+            if (active && (!request || request.signal.aborted)) {
+                immediate = true;
+                clearTimeout(timer);
+                timer = null;
+                schedule(0);
+            }
+        },
+    };
+}
+const homePolls = {};
+
 // 自动保存定时器
 let autoSaveTimer = null;
 
 let configPostQueue = Promise.resolve();
+let mainStartupComplete = false;
+window.ganlanHasPendingWork = () => !mainStartupComplete || autoSaveTimer !== null
+    || Object.keys(pendingAsrChoices).length > 0 || spatialProviderPending !== null;
 
 // 配置键名
 const CONFIG_STORAGE_KEY = 'vrchat_translator_config';
@@ -321,22 +401,24 @@ function renderLocalAsrStatus() {
     }
 }
 
-async function refreshLocalAsrStatus() {
+async function refreshLocalAsrStatus(signal) {
     if (!isLocalAsrUiEnabled()) return null;
     try {
-        const response = await fetch(API_BASE + '/local-asr/status');
+        const response = await fetch(API_BASE + '/local-asr/status', { signal });
         if (!response.ok) return null;
-        localAsrPayload = await response.json();
+        const payload = await response.json();
+        if (signal?.aborted) return null;
+        localAsrPayload = payload;
         renderLocalAsrStatus();
         return localAsrPayload;
     } catch (error) {
-        console.warn('Local ASR status failed:', error);
+        if (!signal?.aborted) console.warn('Local ASR status failed:', error);
         return null;
     }
 }
 
-async function onAsrModelChange(lane) {
-    if (asrModelUpdating) return;
+async function onAsrModelChange(lane, readyPayload, signal) {
+    if (asrModelUpdating || signal?.aborted) return;
     const select = asrSelect(lane);
     const t = window.i18n ? window.i18n.t : (key) => key;
     const choice = select.value;
@@ -349,8 +431,8 @@ async function onAsrModelChange(lane) {
     try {
         if (desiredModel.startsWith('local:')) {
             pendingAsrChoices[lane] = desiredModel;
-            const payload = await refreshLocalAsrStatus();
-            if (!payload?.engines?.[desiredModel.slice(6)]?.ready
+            const payload = readyPayload ?? await refreshLocalAsrStatus(signal);
+            if (signal?.aborted || !payload?.engines?.[desiredModel.slice(6)]?.ready
                 || (lane === 'others' && !choice && pendingAsrChoices.self)) return;
             delete pendingAsrChoices[lane];
         }
@@ -373,8 +455,8 @@ async function onAsrModelChange(lane) {
         window.GanlanApiMode?.syncAsrPanels();
         applyAsrBackendLocks();
         updateDashscopeKeyFieldState();
-        if (lane === 'self' && !pendingAsrChoices.self && pendingAsrChoices.others && !asrSelect('others').value) {
-            await onAsrModelChange('others');
+        if (!signal?.aborted && lane === 'self' && !pendingAsrChoices.self && pendingAsrChoices.others && !asrSelect('others').value) {
+            await onAsrModelChange('others', readyPayload, signal);
         }
     }
 }
@@ -403,14 +485,15 @@ async function downloadLocalAsrModels(lane) {
     }
 }
 
-async function pollLocalAsrStatus() {
+async function pollLocalAsrStatus(signal) {
     if (!localAsrPayload?.download?.running
         && !Object.keys(ASR_MODEL_SELECTORS).some(lane => chosenAsrModel(lane).startsWith('local:'))) return;
-    const payload = await refreshLocalAsrStatus();
+    const payload = await refreshLocalAsrStatus(signal);
+    if (signal?.aborted) return;
     const readyLane = Object.keys(ASR_MODEL_SELECTORS).find(lane =>
         pendingAsrChoices[lane] && payload?.engines?.[pendingAsrChoices[lane].slice(6)]?.ready
         && (lane === 'self' || asrSelect(lane).value || !pendingAsrChoices.self));
-    if (readyLane && !asrModelUpdating) await onAsrModelChange(readyLane);
+    if (readyLane && !asrModelUpdating) await onAsrModelChange(readyLane, payload, signal);
 }
 
 function updateLocalAsrUiVisibility() {
@@ -421,7 +504,7 @@ function updateLocalAsrUiVisibility() {
             option.disabled = !isLocalAsrUiEnabled();
         });
     }
-    void pollLocalAsrStatus();
+    homePolls.localAsr?.refresh();
 }
 
 function onLocalAsrSettingChange(changedElement = null) {
@@ -461,9 +544,7 @@ function updateVrcxBridgeControlsVisibility() {
     if (controls) {
         controls.style.display = visible ? 'flex' : 'none';
     }
-    if (visible) {
-        void refreshVrcxBridgeStatus();
-    }
+    homePolls.vrcx?.refresh();
 }
 
 function onVrcxBridgeVisibilityChange() {
@@ -543,12 +624,13 @@ async function copyVrcxBridgeScript() {
     }
 }
 
-async function refreshVrcxBridgeStatus() {
+async function refreshVrcxBridgeStatus(signal) {
     if (!isVrcxBridgeButtonVisible()) return;
     try {
-        const response = await fetch(`${API_BASE}/vrcx-bridge/status`, { cache: 'no-store' });
+        const response = await fetch(`${API_BASE}/vrcx-bridge/status`, { cache: 'no-store', signal });
         if (!response.ok) return;
         const status = await response.json();
+        if (signal?.aborted) return;
         if (status.connected) {
             const ageSeconds = Math.max(0, Math.round((status.ageMs || 0) / 1000));
             setVrcxBridgeStatusText('status.vrcxBridgeConnected', { seconds: ageSeconds });
@@ -558,7 +640,7 @@ async function refreshVrcxBridgeStatus() {
             setVrcxBridgeStatusText('status.vrcxBridgeIdle');
         }
     } catch (error) {
-        console.warn('获取 VRCX 上下文桥接状态失败:', error);
+        if (!signal?.aborted) console.warn('获取 VRCX 上下文桥接状态失败:', error);
     }
 }
 
@@ -839,17 +921,20 @@ function renderLocalTranslationStatus() {
     button.disabled = !!download?.running;
 }
 
-async function refreshLocalTranslationStatus() {
+async function refreshLocalTranslationStatus(signal) {
     if (document.getElementById('translation-api-type')?.value !== 'local_llm' || localTranslationStatusPending) return;
     localTranslationStatusPending = true;
     try {
-        const response = await fetch(`${API_BASE}/local-translation/status`);
-        if (response.ok) localTranslationStatus = await response.json();
+        const response = await fetch(`${API_BASE}/local-translation/status`, { signal });
+        if (response.ok) {
+            const status = await response.json();
+            if (!signal?.aborted) localTranslationStatus = status;
+        }
     } catch (error) {
-        console.warn('Local translation status unavailable', error);
+        if (!signal?.aborted) console.warn('Local translation status unavailable', error);
     } finally {
         localTranslationStatusPending = false;
-        renderLocalTranslationStatus();
+        if (!signal?.aborted) renderLocalTranslationStatus();
     }
 }
 
@@ -1647,25 +1732,9 @@ document.addEventListener('DOMContentLoaded', async function () {
     applyAsrBackendLocks();
     updateOscCompatModeUi();
     loadEnvStatus();
-    refreshMicDevices(true);
     setupMicDeviceAutoRefresh();
     updateDashscopeKeyFieldState();
-    const statusLoaded = await updateStatus();
-    if (!statusLoaded) {
-        const startBtn = document.getElementById('start-btn');
-        const t = window.i18n ? window.i18n.t : (key) => key;
-        if (startBtn) {
-            setElementI18nText(startBtn, 'btn.startAllModes', t);
-            startBtn.disabled = false;
-        }
-    }
-    updateIpcStatus();
-    // 每2秒更新一次状态
-    setInterval(updateStatus, 2000);
-    setInterval(updateIpcStatus, 2500);
-    setInterval(refreshVrcxBridgeStatus, 5000);
-    setInterval(() => { void pollLocalAsrStatus(); }, 2000);
-    setInterval(() => { void refreshLocalTranslationStatus(); }, 2000);
+    startHomePolling();
 
     // 显示配置保存提示
     showConfigStorageInfo();
@@ -1674,6 +1743,7 @@ document.addEventListener('DOMContentLoaded', async function () {
     if (switchLlmStreamingBtn) {
         switchLlmStreamingBtn.addEventListener('click', switchToLLMStreamingTranslation);
     }
+    mainStartupComplete = true;
 });
 
 document.addEventListener('i18n:languageChanged', function () {
@@ -1684,10 +1754,10 @@ document.addEventListener('i18n:languageChanged', function () {
     renderLocalTranslationStatus();
     renderLanguageComboMenus();
     refreshLanguageComboClearLabels();
-    refreshMicDevices(true);
+    homePolls.micDevices?.refresh();
     updateDashscopeKeyFieldState();
-    updateStatus();
-    refreshVrcxBridgeStatus();
+    homePolls.status?.refresh();
+    homePolls.vrcx?.refresh();
 });
 
 // 从服务器加载进程内凭据状态
@@ -1735,9 +1805,6 @@ function updateMicGainReadout(slider) {
     if (readout) readout.textContent = `+${slider.value} dB`;
 }
 
-let micLevelTimer = null;
-let micLevelRequest = null;
-
 function renderMicLevel(snapshot) {
     const fill = document.getElementById('mic-level-bar-fill');
     const readout = document.getElementById('mic-level-readout');
@@ -1760,45 +1827,47 @@ function renderMicLevel(snapshot) {
     }
 }
 
-async function pollMicLevel() {
-    if (micLevelRequest) return;
-    const request = new AbortController();
-    micLevelRequest = request;
+async function pollMicLevel(signal) {
     try {
-        const response = await fetch(`${API_BASE}/audio/mic-level`, {
-            signal: request.signal,
-            cache: 'no-store',
-        });
+        const response = await fetch(`${API_BASE}/audio/mic-level`, { signal, cache: 'no-store' });
         const snapshot = response.ok ? await response.json() : null;
-        if (!request.signal.aborted) renderMicLevel(snapshot);
+        if (!signal.aborted) renderMicLevel(snapshot);
     } catch {
-        if (!request.signal.aborted) renderMicLevel();
-    } finally {
-        if (micLevelRequest === request) micLevelRequest = null;
+        if (!signal.aborted) renderMicLevel();
     }
 }
 
 function syncMicLevelPolling() {
-    const page = document.getElementById('page-translate');
-    if (!document.hidden && page && !page.hidden && lastModeStatus.self === 'running') {
-        if (micLevelTimer === null) {
-            micLevelTimer = setInterval(pollMicLevel, 180);
-            void pollMicLevel();
-        }
-        return;
-    }
-
-    if (micLevelTimer !== null) {
-        clearInterval(micLevelTimer);
-        micLevelTimer = null;
-        micLevelRequest?.abort();
-        micLevelRequest = null;
-        renderMicLevel();
-    }
+    homePolls.micLevel?.sync();
 }
 
-document.addEventListener('visibilitychange', syncMicLevelPolling);
 document.addEventListener('ganlan:page', syncMicLevelPolling);
+document.addEventListener('ganlan:page', () => homePolls.logs?.sync());
+
+function startHomePolling() {
+    homePolls.status = visiblePoll(async signal => {
+        if (await updateStatus(signal) || signal.aborted) return;
+        const startBtn = document.getElementById('start-btn');
+        if (startBtn && startBtn.disabled && !document.body.dataset.serviceLifecycle) {
+            setElementI18nText(startBtn, 'btn.startAllModes', window.i18n?.t || (key => key));
+            startBtn.disabled = false;
+        }
+    }, 2000);
+    homePolls.logs = visiblePoll(refreshLogs, 2000, { enabled: isLogViewerVisible });
+    homePolls.localAsr = visiblePoll(pollLocalAsrStatus, 2000);
+    homePolls.localTranslation = visiblePoll(refreshLocalTranslationStatus, 2000);
+    homePolls.ipc = visiblePoll(updateIpcStatus, 2500);
+    homePolls.vrcx = visiblePoll(refreshVrcxBridgeStatus, 5000, { enabled: isVrcxBridgeButtonVisible });
+    homePolls.micDevices = visiblePoll(signal => refreshMicDevices(true, signal), 5000);
+    homePolls.vrchatMic = visiblePoll(refreshVrchatMicStatus, 5000);
+    homePolls.micLevel = visiblePoll(pollMicLevel, 180, {
+        enabled: () => {
+            const page = document.getElementById('page-translate');
+            return page && !page.hidden && lastModeStatus.self === 'running';
+        },
+        onPause: renderMicLevel,
+    });
+}
 
 function applyMicGainConfig(config = {}) {
     const autoGain = document.getElementById('mic-auto-gain');
@@ -1846,13 +1915,14 @@ async function onMicDeviceChange(micSelect) {
 }
 
 // 刷新麦克风列表。选项的值是后端录音用的设备 ID（Windows 上是 WASAPI 端点 ID）
-async function refreshMicDevices(preserveSelection = true) {
+async function refreshMicDevices(preserveSelection = true, signal) {
     const micSelect = document.getElementById('mic-device');
     if (!micSelect) return;
 
     try {
-        const response = await fetch(`${API_BASE}/audio/input-devices`);
+        const response = await fetch(`${API_BASE}/audio/input-devices`, { signal });
         const data = await response.json();
+        if (signal?.aborted || data.pending) return;
         // 列不出来时保留现在的选项，不要把选好的麦克风清掉
         if (!response.ok || data.error) {
             console.warn('获取麦克风列表失败:', data.error || response.status);
@@ -1899,7 +1969,7 @@ async function refreshMicDevices(preserveSelection = true) {
         setMicDeviceSelectValue(micSelect, selection, previousLabel);
     } catch (e) {
         // 静默失败：不影响其它功能
-        console.warn('获取麦克风列表失败:', e);
+        if (!signal?.aborted) console.warn('获取麦克风列表失败:', e);
     }
 }
 
@@ -1908,17 +1978,15 @@ function setupMicDeviceAutoRefresh() {
     try {
         if (navigator.mediaDevices) {
             if (typeof navigator.mediaDevices.addEventListener === 'function') {
-                navigator.mediaDevices.addEventListener('devicechange', () => refreshMicDevices(true));
+                navigator.mediaDevices.addEventListener('devicechange', () => homePolls.micDevices?.refresh());
             } else if ('ondevicechange' in navigator.mediaDevices) {
-                navigator.mediaDevices.ondevicechange = () => refreshMicDevices(true);
+                navigator.mediaDevices.ondevicechange = () => homePolls.micDevices?.refresh();
             }
         }
     } catch (_) {
         // ignore
     }
 
-    // 后端设备列表变化更可靠：做一个低频轮询刷新
-    setInterval(() => refreshMicDevices(true), 5000);
 }
 
 // 显示配置保存信息
@@ -2119,6 +2187,63 @@ async function changeSelfConfirmMode(input) {
     }
 }
 
+let reverseTranslationEnabled = false;
+let reverseTranslationBusy = false;
+let reverseTranslationRevision = 0;
+let reverseTranslationStatusMs = 0;
+
+function renderReverseTranslationControls() {
+    const button = document.getElementById('home-toggle-reverse-translation');
+    button.setAttribute('aria-pressed', String(reverseTranslationEnabled));
+    button.title = window.i18n?.t(reverseTranslationEnabled ? 'reverse.on' : 'reverse.off') || '';
+    for (const id of ['home-toggle-reverse-translation', 'enable-reverse-translation', 'others-enable-reverse-translation']) {
+        document.getElementById(id).disabled = reverseTranslationBusy;
+    }
+}
+
+function applyReverseTranslationSetting(enabled) {
+    reverseTranslationEnabled = enabled;
+    document.getElementById('enable-reverse-translation').checked = enabled;
+    document.getElementById('others-enable-reverse-translation').checked = enabled;
+    renderReverseTranslationControls();
+}
+
+function saveReverseTranslationDraft() {
+    try {
+        const draft = JSON.parse(localStorage.getItem(CONFIG_STORAGE_KEY) || '{}');
+        draft.translation = { ...draft.translation, enable_reverse_translation: reverseTranslationEnabled };
+        localStorage.setItem(CONFIG_STORAGE_KEY, JSON.stringify(draft));
+    } catch (error) {
+        console.warn('Could not update the local back-translation preference:', error);
+    }
+}
+
+async function changeReverseTranslationMode(enabled) {
+    if (reverseTranslationBusy) return;
+    const previous = reverseTranslationEnabled;
+    reverseTranslationBusy = true;
+    reverseTranslationRevision++;
+    applyReverseTranslationSetting(enabled);
+    try {
+        const response = await fetch(`${API_BASE}/reverse-translation/mode`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ enabled }),
+        });
+        const result = await response.json();
+        if (!response.ok || !result.success) throw new Error('reverse.error');
+        applyReverseTranslationSetting(result.enabled);
+        saveReverseTranslationDraft();
+    } catch {
+        applyReverseTranslationSetting(previous);
+        showMessage(window.i18n?.t('reverse.error') || 'reverse.error', 'error');
+    } finally {
+        reverseTranslationBusy = false;
+        reverseTranslationRevision++;
+        renderReverseTranslationControls();
+    }
+}
+
 
 // 从 localStorage 加载配置
 function loadConfigFromLocalStorage() {
@@ -2157,7 +2282,7 @@ function loadConfigFromLocalStorage() {
                 document.getElementById('enable-arabic-reshaper').checked = config.translation.enable_arabic_reshaper ?? true;
                 document.getElementById('remove-trailing-period').checked = config.translation.remove_trailing_period ?? false;
                 document.getElementById('text-fancy-style').value = config.translation.text_fancy_style || 'none';
-                document.getElementById('enable-reverse-translation').checked = config.translation.enable_reverse_translation ?? false;
+                applyReverseTranslationSetting(config.translation.enable_reverse_translation === true);
 
                 const showTag = document.getElementById('show-original-and-lang-tag');
                 if (showTag) {
@@ -2362,7 +2487,7 @@ function loadDefaultConfig() {
     document.getElementById('enable-arabic-reshaper').checked = true;
     document.getElementById('remove-trailing-period').checked = false;
     document.getElementById('text-fancy-style').value = 'none';
-    document.getElementById('enable-reverse-translation').checked = false;
+    applyReverseTranslationSetting(false);
     const streamingModeEl = document.getElementById('openrouter-streaming-mode');
     if (streamingModeEl) {
         streamingModeEl.checked = true;
@@ -2507,7 +2632,7 @@ function applyServerConfigPayload(config) {
     document.getElementById('enable-arabic-reshaper').checked = config.translation.enable_arabic_reshaper ?? true;
     document.getElementById('remove-trailing-period').checked = config.translation.remove_trailing_period ?? false;
     document.getElementById('text-fancy-style').value = config.translation.text_fancy_style || 'none';
-    document.getElementById('enable-reverse-translation').checked = config.translation.enable_reverse_translation ?? false;
+    applyReverseTranslationSetting(config.translation.enable_reverse_translation === true);
     const showTag = document.getElementById('show-original-and-lang-tag');
     if (showTag) {
         showTag.checked = config.translation.show_original_and_lang_tag ?? true;
@@ -2627,20 +2752,26 @@ function applyServerConfigPayload(config) {
  * 1. 后端 boot_ms ≠ 本地记录 → 后端重启过 → 把大面板本地配置推到后端（用户上次存的就是最终态）
  * 2. 同一运行期 → 比较 config_applied_at_ms 与 touch_main_ms，谁大听谁
  */
-async function reconcileMainConfigWithServerAtStartup() {
+async function reconcileMainConfigWithServerAtStartup(signal) {
     try {
-        const response = await fetch(`${API_BASE}/config`);
+        const response = await fetch(`${API_BASE}/config`, { signal });
         if (!response.ok) return;
         const serverCfg = await response.json();
+        if (signal?.aborted) return;
 
         const serverBootMs = Number(serverCfg.backend_boot_ms) || 0;
         const lastSeenBootMs = getLastSeenBootMs();
         const serverAppliedMs = Number(serverCfg.config_applied_at_ms) || 0;
         const clientMs = getMainConfigTouchMs();
+        const persistedReverse = serverCfg.reverse_translation_persisted === true;
+        if (persistedReverse && !reverseTranslationBusy) {
+            applyReverseTranslationSetting(serverCfg.translation.enable_reverse_translation === true);
+            saveReverseTranslationDraft();
+        }
 
         if (serverBootMs !== lastSeenBootMs) {
             // 后端（重新）启动过 → 大面板本地配置推到后端
-            const ok = await saveConfig(true, true, true);
+            const ok = await saveConfig(true, true, true, persistedReverse ? undefined : reverseTranslationEnabled);
             if (ok) setLastSeenBootMs(serverBootMs);
             console.log(ok
                 ? '对账：后端新启动，已将本地配置推送到服务器'
@@ -2661,7 +2792,7 @@ async function reconcileMainConfigWithServerAtStartup() {
         }
         // 相等 → 已同步，无需操作
     } catch (e) {
-        console.warn('对账失败:', e);
+        if (!signal?.aborted) console.warn('对账失败:', e);
     }
 }
 
@@ -2858,7 +2989,7 @@ function handleTranslationApiChange(event) {
     const warningElement = document.getElementById('translation-api-warning');
 
     updateOpenRouterStreamingUi();
-    void refreshLocalTranslationStatus();
+    homePolls.localTranslation?.refresh();
     const expandLlmPanel = newApi === 'openrouter' && !isLLMConnectionFieldsComplete();
     updateLLMSettingsVisibility(newApi, expandLlmPanel);
     updateLLMStreamingPromoState();
@@ -2887,7 +3018,8 @@ document.addEventListener('DOMContentLoaded', function () {
 });
 
 // 当设置改变时自动保存（延迟保存，避免频繁请求）
-function onSettingChange(changedElement = null, { applySelfConfirm = false } = {}) {
+function onSettingChange(changedElement = null, { applySelfConfirm = false, applyReverse = false } = {}) {
+    const reverseSetting = applyReverse ? reverseTranslationEnabled : undefined;
     touchMainPanelUserEditedAt();
     applyAsrBackendLocks();
     applyAutoLanguageDetectorIfNeeded();
@@ -2902,7 +3034,7 @@ function onSettingChange(changedElement = null, { applySelfConfirm = false } = {
 
     // 200ms后自动保存（更快响应，静默保存）
     autoSaveTimer = setTimeout(async () => {
-        const saveSucceeded = await saveConfig(true, applySelfConfirm);
+        const saveSucceeded = await saveConfig(true, applySelfConfirm, undefined, reverseSetting);
         if (!saveSucceeded) {
             if (lastAsrSaveError) {
                 for (const lane of Object.keys(ASR_MODEL_SELECTORS)) {
@@ -2953,7 +3085,7 @@ function postConfig(config) {
 }
 
 // 保存配置
-async function saveConfig(autoSave = false, applySelfConfirm = false, applySpatialProvider = !autoSave) {
+async function saveConfig(autoSave = false, applySelfConfirm = false, applySpatialProvider = !autoSave, reverseSetting) {
     lastAsrSaveError = '';
     const t = window.i18n ? window.i18n.t : (key) => key;
 
@@ -3004,7 +3136,6 @@ async function saveConfig(autoSave = false, applySelfConfirm = false, applySpati
                 enable_arabic_reshaper: document.getElementById('enable-arabic-reshaper').checked,
                 remove_trailing_period: document.getElementById('remove-trailing-period').checked,
                 text_fancy_style: document.getElementById('text-fancy-style').value || 'none',
-                enable_reverse_translation: document.getElementById('enable-reverse-translation').checked,
                 show_original_and_lang_tag: document.getElementById('show-original-and-lang-tag')
                     ? document.getElementById('show-original-and-lang-tag').checked
                     : true,
@@ -3080,6 +3211,7 @@ async function saveConfig(autoSave = false, applySelfConfirm = false, applySpati
             delete config.api_keys.llm;
         }
         if (!applySelfConfirm) delete config.translation.self_confirm_before_send;
+        if (typeof reverseSetting === 'boolean') config.translation.enable_reverse_translation = reverseSetting;
         const providerEdit = spatialProviderPending;
         if (!providerEdit && !applySpatialProvider) delete config.spatial.ocr_provider;
         const result = await postConfig(config);
@@ -3167,15 +3299,17 @@ function renderServiceLifecycle(status, t) {
 
 }
 
-async function updateStatus() {
+async function updateStatus(signal) {
     const revision = {...overlayRevision};
+    const reverseRevision = reverseTranslationRevision;
     try {
-        const response = await fetch(`${API_BASE}/status`);
+        const response = await fetch(`${API_BASE}/status`, { signal });
         const status = await response.json();
+        if (signal?.aborted) return false;
         const bootMs = Number(status.backend_boot_ms) || 0;
         const lastBoot = getLastSeenBootMs();
         if (bootMs && lastBoot && bootMs !== lastBoot) {
-            restartConfigSync ??= reconcileMainConfigWithServerAtStartup().finally(() => { restartConfigSync = null; });
+            restartConfigSync ??= reconcileMainConfigWithServerAtStartup(signal).finally(() => { restartConfigSync = null; });
             await restartConfigSync;
             return true;
         }
@@ -3187,12 +3321,18 @@ async function updateStatus() {
         const micSyncChanged = micSync && !micSync.disabled && typeof status.sync_vrc_mic_state === 'boolean'
             && micSync.checked !== status.sync_vrc_mic_state;
         renderServiceLifecycle(status, t);
+        renderOthersStatus(status.others_status);
         // VR 附属程序那边也能切桌面/VR，跟着后端走
         if (status.display_mode && status.display_mode !== currentDisplayMode && !displayModeBusy) {
             applyDisplayMode(status.display_mode);
             saveConfigToLocalStorage();
         }
         renderVrOverlayStatus(status.vr_overlay, t);
+        if (pendingVrReset !== null && status.vr_overlay?.ready
+            && status.vr_overlay.applied_reset_version === pendingVrReset) {
+            pendingVrReset = null;
+            showMessage(t('home.vrResetApplied'), 'success');
+        }
         for (const role of ['desktop', 'vr']) {
             const input = document.getElementById(`home-toggle-${role}-overlay`);
             const value = status[role + '_overlay_enabled'];
@@ -3207,6 +3347,14 @@ async function updateStatus() {
         // 后端时间戳比大面板记录更新 → 有人（小面板等）在别处改了配置 → 拉到大面板
         const serverTs = Number(status.config_applied_at_ms) || 0;
         const mainTs = getMainConfigTouchMs();
+        if (!reverseTranslationBusy && reverseRevision === reverseTranslationRevision
+            && serverTs >= reverseTranslationStatusMs && typeof status.reverse_translation_enabled === 'boolean') {
+            reverseTranslationStatusMs = serverTs;
+            if (status.reverse_translation_enabled !== reverseTranslationEnabled) {
+                applyReverseTranslationSetting(status.reverse_translation_enabled);
+                saveReverseTranslationDraft();
+            }
+        }
         if (spatialProviderPending === null && serverTs >= spatialProviderStatusMs
             && ['cloud', 'local'].includes(status.spatial?.ocr_provider)) {
             spatialProviderStatusMs = serverTs;
@@ -3251,7 +3399,7 @@ async function updateStatus() {
         updateHomeLabels();
         return true;
     } catch (error) {
-        console.error('更新状态失败:', error);
+        if (!signal?.aborted) console.error('更新状态失败:', error);
         return false;
     }
 }
@@ -3455,7 +3603,7 @@ async function startService(modes = ['self']) {
                 showMessage('⚠️ ' + acceleratorWarning, 'warning');
             }
             await updateStatus();
-            setTimeout(updateStatus, 500);
+            homePolls.status?.refresh();
         } else {
             const localizedMsg = localizeBackendMessage(result.message_id, result.message);
             showMessage('❌ ' + t('msg.serviceStartFailed') + localizedMsg, 'error');
@@ -3477,6 +3625,7 @@ const modeBusy = {};
 let lastModeToggles = {...DEFAULT_MODE_TOGGLES};
 const overlayPreferences = {desktop: true, vr: true};
 const overlayRevision = {desktop: 0, vr: 0};
+let pendingVrReset = null;
 let lastModeStatus = { self: 'stopped', others: 'stopped' };
 
 function setModeBusy(mode, busy) {
@@ -3560,7 +3709,7 @@ async function stopService() {
                 : 'msg.serviceStopping';
             showMessage(t(stopMessageKey), 'success');
             await updateStatus();
-            setTimeout(updateStatus, 500);
+            homePolls.status?.refresh();
         } else {
             const localizedMsg = localizeBackendMessage(result.message_id, result.message);
             showMessage(t('msg.serviceStopFailed') + localizedMsg, 'error');
@@ -3611,7 +3760,7 @@ async function restartService() {
             if (vrchatOscWarning) {
                 showMessage('⚠️ ' + vrchatOscWarning, 'warning');
             }
-            setTimeout(updateStatus, 500);
+            homePolls.status?.refresh();
             return true;
         } else {
             const localizedMsg = localizeBackendMessage(result.message_id, result.message);
@@ -3732,7 +3881,7 @@ async function resetToDefaults() {
 
         restoreApiCardFields(apiCardSnapshot);
 
-        const saveSucceeded = await saveConfig(true, true);
+        const saveSucceeded = await saveConfig(true, true, undefined, reverseTranslationEnabled);
         if (!saveSucceeded) {
             throw new Error('default configuration was rejected by backend');
         }
@@ -4122,6 +4271,7 @@ function toggleCollapsible(id) {
     }
     syncCollapsibleContainerState(content);
     syncCollapsibleAccessibility(content);
+    if (id === 'logs-settings') homePolls.logs?.sync();
 }
 
 // 打开状态小面板
@@ -4169,7 +4319,7 @@ function renderVrOverlayStatus(info, t) {
     const row = document.getElementById('vr-status-row');
     const text = document.getElementById('vr-status-text');
     if (!row || !text) return;
-    const connected = !!info?.connected;
+    const connected = info?.ready === true;
     row.dataset.connected = connected ? 'true' : 'false';
     setElementI18nText(text, connected ? 'home.vrConnected' : 'home.vrWaiting', t);
 }
@@ -4179,7 +4329,7 @@ async function launchVrOverlay() {
         const response = await fetch(`${API_BASE}/vr/launch`, { method: 'POST' });
         const result = await response.json();
         showMessage((result.success ? '' : '❌ ') + (result.message || ''), result.success ? 'success' : 'error');
-        setTimeout(updateStatus, 3000);
+        homePolls.status?.refresh();
     } catch (error) {
         showMessage('❌ ' + error, 'error');
     }
@@ -4248,7 +4398,28 @@ async function changeHomeOverlay(role, input) {
     }
 }
 
+async function resetHomeVrOverlay(button) {
+    if (button.disabled) return;
+    button.disabled = true;
+    try {
+        const response = await fetch(`${API_BASE}/vr/reset-overlay-position`, {method: 'POST'});
+        const result = await response.json();
+        if (!response.ok || !result.success || !Number.isSafeInteger(result.overlay_reset_version)
+            || result.overlay_reset_version <= 0) throw new Error();
+        pendingVrReset = result.overlay_reset_version;
+        showMessage(t('home.vrResetSaved'), 'success');
+        void updateStatus();
+    } catch {
+        showMessage(t('home.vrResetFailed'), 'error');
+    } finally {
+        button.disabled = false;
+    }
+}
+
 function setupHomeControls() {
+    document.getElementById('home-toggle-reverse-translation').addEventListener('click', () =>
+        changeReverseTranslationMode(!reverseTranslationEnabled));
+    document.addEventListener('i18n:languageChanged', renderReverseTranslationControls);
     for (const role of Object.keys(DEFAULT_MODE_TOGGLES)) {
         const input = document.getElementById('home-toggle-' + role);
         input.disabled = false;
@@ -4260,6 +4431,8 @@ function setupHomeControls() {
         input.disabled = false;
         input.addEventListener('change', () => changeHomeOverlay(role, input));
     }
+    const reset = document.getElementById('home-reset-vr-overlay');
+    reset.addEventListener('click', () => resetHomeVrOverlay(reset));
     document.querySelectorAll('[data-ui-lang]').forEach(button => {
         button.addEventListener('click', () => {
             const select = document.getElementById('language-selector');
@@ -4292,10 +4465,11 @@ function setupHomeControls() {
     updateHomeLabels();
 }
 
-async function updateIpcStatus() {
+async function updateIpcStatus(signal) {
     try {
-        const response = await fetch(`${API_BASE}/ipc_status`);
+        const response = await fetch(`${API_BASE}/ipc_status`, { signal });
         const status = await response.json();
+        if (signal?.aborted) return;
         
         const textSpan = document.getElementById('ipc-status-text');
         const dot = document.getElementById('ipc-status-dot');
@@ -4316,9 +4490,10 @@ async function updateIpcStatus() {
             if (smartSection) {
                 smartSection.style.display = '';
                 
-                fetch(`${API_BASE}/smart-target-status`)
+                await fetch(`${API_BASE}/smart-target-status`, { signal })
                     .then(r => r.json())
                     .then(status => {
+                        if (signal?.aborted) return;
                         const recentEl = document.getElementById('smart-target-recent-langs');
                         if (!recentEl) return;
                         if (status.recent_languages && status.recent_languages.length > 0) {
@@ -4339,7 +4514,7 @@ async function updateIpcStatus() {
             }
         }
     } catch (error) {
-        console.error('更新 IPC 状态失败:', error);
+        if (!signal?.aborted) console.error('更新 IPC 状态失败:', error);
     }
 }
 
@@ -4496,7 +4671,10 @@ async function applySelectedPreset() {
         applyPresetValuesToForm(data.values);
         if (status) { status.style.color = 'var(--success)'; status.textContent = `✓ 已应用「${name}」`; }
         if (typeof onSettingChange === 'function') {
-            onSettingChange(null, { applySelfConfirm: 'SELF_CONFIRM_BEFORE_SEND' in data.values });
+            onSettingChange(null, {
+                applySelfConfirm: 'SELF_CONFIRM_BEFORE_SEND' in data.values,
+                applyReverse: 'ENABLE_REVERSE_TRANSLATION' in data.values,
+            });
         }
     } catch (err) {
         if (status) { status.style.color = 'var(--danger)'; status.textContent = `✗ ${err.message || err}`; }
@@ -4891,6 +5069,9 @@ function applyPresetValuesToForm(values) {
         delete pendingAsrChoices[lane];
         delete asrSwitchErrors[lane];
     }
+    if ('ENABLE_REVERSE_TRANSLATION' in values) {
+        applyReverseTranslationSetting(values.ENABLE_REVERSE_TRANSLATION === true);
+    }
     if (['cloud', 'local'].includes(values.SPATIAL_OCR_PROVIDER)) {
         spatialProviderPending = { provider: values.SPATIAL_OCR_PROVIDER };
     }
@@ -4968,7 +5149,7 @@ function onVrchatMicSettingChange() {
             if (typeof saveConfigToLocalStorage === 'function') saveConfigToLocalStorage();
         }
     }).catch(() => {});
-    refreshVrchatMicStatus();
+    homePolls.vrchatMic?.refresh();
 }
 
 async function onVrcMicSyncChange() {
@@ -4993,12 +5174,12 @@ async function onVrcMicSyncChange() {
     }
 }
 
-async function refreshVrchatMicStatus() {
+async function refreshVrchatMicStatus(signal) {
     const statusEl = document.getElementById('vrchat-mic-status');
     try {
-        const resp = await fetch('/api/vrchat/mic-status');
+        const resp = await fetch('/api/vrchat/mic-status', { signal });
         const data = await resp.json();
-        if (!statusEl) return;
+        if (signal?.aborted || data.pending || !statusEl) return;
 
         const running = !!data.is_running;
         const should = data.live_open !== undefined ? !!data.live_open : !!data.should_translate;
@@ -5031,6 +5212,7 @@ async function refreshVrchatMicStatus() {
         const detail = data.live_detail || data.detail || '';
         if (detail) statusEl.title = detail;
     } catch (err) {
+        if (signal?.aborted) return;
         _setVrchatMicStatusRow(
             'vrchat-mic-process-dot',
             'vrchat-mic-process-text',
@@ -5063,166 +5245,126 @@ function applyVrchatMicSettingsToForm(configData) {
     }
 }
 
-// 在配置加载时应用 + 定时刷新
-document.addEventListener('DOMContentLoaded', () => {
-    // 初始化时读取一次（在配置应用后）
-    setTimeout(() => {
-        refreshVrchatMicStatus();
-        refreshOthersStatus();
-    }, 1500);
-    // 每 5 秒刷新状态
-    setInterval(() => {
-        refreshVrchatMicStatus();
-        refreshOthersStatus();
-    }, 5000);
-});
-
-async function refreshOthersStatus() {
+function renderOthersStatus(status) {
     const el = document.getElementById('others-status-text');
-    if (!el) return;
-    try {
-        const resp = await fetch('/api/subtitles');
-        const data = await resp.json();
-        const st = data.others_status || {};
-        const enabled = !!st.enabled;
-        const status = st.capture_status || 'idle';
-        const pid = st.capture_pid;
-        const speakers = st.speaker_count || 0;
-        if (!enabled) {
-            el.textContent = (typeof t === 'function' ? t('label.othersEnabled') : '启用翻译他人') + ': OFF';
-            return;
-        }
-        let msg = `ON · ${status}`;
-        if (pid) msg += ` · PID ${pid}`;
-        msg += ` · speakers ${speakers}`;
-        el.textContent = msg;
-    } catch (err) {
-        el.textContent = '-';
+    if (!el || !status) return;
+    if (!status.enabled) {
+        el.textContent = (window.i18n?.t('label.othersEnabled') || '启用翻译他人') + ': OFF';
+        return;
     }
+    const pid = status.capture_pid ? ` · PID ${status.capture_pid}` : '';
+    el.textContent = `ON · ${status.capture_status || 'idle'}${pid} · speakers ${status.speaker_count || 0}`;
 }
 
 // ==========================================================================
 // 运行日志
 // ==========================================================================
+const LOG_CHAR_LIMIT = 200000;
 let logsLastTs = null;
-let logsLastKey = null; // 已显示的最后一条 (t,line)，用于去重
-let logsViewerEl = null;
-let logsStatusEl = null;
+let logsAtLastTs = new Map();
+let logsChars = 0;
+let logsLines = 0;
+let logsTruncated = false;
+let logsGeneration = 0;
 
-function _setLogsEmptyPlaceholder() {
-    if (!logsViewerEl) return;
-    logsViewerEl.textContent = '暂无日志';
-    logsViewerEl.dataset.raw = '';
-    // 首次空结果不标记 inited，后续仍可全量渲染真实日志
-    if (logsStatusEl) logsStatusEl.textContent = '共 0 行';
+function isLogViewerVisible() {
+    const page = document.getElementById('page-system');
+    const settings = document.getElementById('logs-settings');
+    return page && !page.hidden && settings && !settings.classList.contains('collapsed');
 }
 
-async function refreshLogs() {
+function logLine(item) {
+    return String(typeof item === 'object' && item !== null ? item.line ?? '' : item ?? '');
+}
+
+function appendLogs(viewer, lines) {
+    const stickToBottom = !logsLines || viewer.scrollHeight - viewer.scrollTop - viewer.clientHeight <= 24;
+    const scrollTop = viewer.scrollTop;
+    if (!logsLines) viewer.textContent = '';
+    const fragment = document.createDocumentFragment();
+    for (const line of lines) {
+        const text = (logsLines ? '\n' : '') + line;
+        fragment.appendChild(document.createTextNode(text));
+        logsChars += text.length;
+        logsLines++;
+    }
+    viewer.appendChild(fragment);
+
+    let removedHeight = 0;
+    if (logsChars > LOG_CHAR_LIMIT) {
+        const heightBeforeTrim = stickToBottom ? 0 : viewer.scrollHeight;
+        while (logsChars - viewer.firstChild.length >= LOG_CHAR_LIMIT) {
+            logsChars -= viewer.firstChild.length;
+            viewer.firstChild.remove();
+            logsLines--;
+        }
+        // A remaining separator at the head belongs to the removed line.
+        const head = viewer.firstChild;
+        const trim = Math.max(logsChars - LOG_CHAR_LIMIT, Number(head.data.startsWith('\n')));
+        head.deleteData(0, trim);
+        logsChars -= trim;
+        logsTruncated = true;
+        if (!stickToBottom) removedHeight = heightBeforeTrim - viewer.scrollHeight;
+    }
+    viewer.scrollTop = stickToBottom ? viewer.scrollHeight : Math.max(0, scrollTop - removedHeight);
+}
+
+async function refreshLogs(signal) {
     try {
-        if (!logsViewerEl) logsViewerEl = document.getElementById('logs-viewer');
-        if (!logsViewerEl) return;
-        if (!logsStatusEl) logsStatusEl = document.getElementById('logs-status');
+        const viewer = document.getElementById('logs-viewer');
+        if (!viewer) return;
+        const status = document.getElementById('logs-status');
+        const generation = logsGeneration;
 
         const params = new URLSearchParams({ limit: '600' });
         if (logsLastTs != null) params.set('after_ts', String(logsLastTs));
-        const resp = await fetch(`/api/logs?${params.toString()}`);
+        const resp = await fetch(`/api/logs?${params.toString()}`, { signal });
         const data = await resp.json();
-        if (!data.success) return;
+        if (signal?.aborted || generation !== logsGeneration || !data.success) return;
 
-        let newLogs = data.logs || [];
-        // 增量：跳过已显示的最后一条（后端 >= 语义会产生重复）
-        if (logsViewerEl.dataset.inited === 'true' && newLogs.length && logsLastKey) {
-            const newest = newLogs[0];
-            if (newest.t === logsLastTs && escKey(newest) === logsLastKey) {
-                newLogs = newLogs.slice(1);
+        const entries = data.logs || [];
+        const latestTs = entries[0]?.t ?? null;
+        const latestLines = new Map();
+        const lines = [];
+        // The cursor is inclusive. Consume already displayed entries from the oldest end,
+        // including repeated lines that share exactly the same timestamp.
+        for (let i = entries.length - 1; i >= 0; i--) {
+            const item = entries[i];
+            const line = logLine(item);
+            if (latestTs !== null && item.t === latestTs) {
+                latestLines.set(line, (latestLines.get(line) || 0) + 1);
             }
+            const repeats = logsLastTs !== null && item.t === logsLastTs && logsAtLastTs.get(line);
+            if (repeats) logsAtLastTs.set(line, repeats - 1);
+            else lines.push(...line.split('\n'));
         }
-        if (newLogs.length) {
-            logsLastTs = newLogs[0].t;
-            logsLastKey = escKey(newLogs[0]);
+        if (entries.length) {
+            logsLastTs = latestTs;
+            logsAtLastTs = latestLines;
         }
-
-        let combined;
-        if (logsViewerEl.dataset.inited !== 'true') {
-            // 首次：全量渲染（顺序 = 最早在前）
-            combined = newLogs.slice().reverse().map(escLogLine).join('\n');
-            if (!combined) {
-                _setLogsEmptyPlaceholder();
-                return;
-            }
-        } else {
-            // 增量：新日志追加到末尾；无新日志时保持原样，避免产生空行
-            const existing = logsViewerEl.dataset.raw || '';
-            const appendLines = newLogs.slice().reverse().map(escLogLine).join('\n');
-            if (appendLines) {
-                combined = existing ? existing + '\n' + appendLines : appendLines;
-            } else {
-                combined = existing;
-            }
-            if (!combined) {
-                _setLogsEmptyPlaceholder();
-                return;
-            }
-        }
-
-        if (combined.length > 200000) {
-            combined = '…(日志过长已截断)…\n' + combined.slice(-200000);
-        }
-        const firstRender = logsViewerEl.dataset.inited !== 'true';
-        if (firstRender || combined !== logsViewerEl.dataset.raw) {
-            // 只有原本就停在底部时才跟随最新日志；用户往上翻着看时保持原位置
-            const distanceFromBottom =
-                logsViewerEl.scrollHeight - logsViewerEl.scrollTop - logsViewerEl.clientHeight;
-            const stickToBottom = firstRender || distanceFromBottom <= 24;
-            const previousScrollTop = logsViewerEl.scrollTop;
-            logsViewerEl.dataset.raw = combined;
-            logsViewerEl.dataset.inited = 'true';
-            logsViewerEl.innerHTML = combined;
-            logsViewerEl.scrollTop = stickToBottom ? logsViewerEl.scrollHeight : previousScrollTop;
-        }
-
-        if (logsStatusEl) {
-            const raw = logsViewerEl.dataset.raw || '';
-            const lineCount = raw ? raw.split('\n').length : 0;
-            logsStatusEl.textContent = `共 ${lineCount} 行`;
+        if (lines.length) appendLogs(viewer, lines);
+        else if (!logsLines) viewer.textContent = '暂无日志';
+        if (status && (lines.length || !logsLines)) {
+            status.style.color = '';
+            status.textContent = `共 ${logsLines} 行${logsTruncated ? '（已截断）' : ''}`;
         }
     } catch (err) {
         // 静默
     }
 }
 
-function escLogLine(item) {
-    // 兼容两种格式：纯字符串，或后端返回的 {t, line} 对象
-    let line = item;
-    if (item && typeof item === 'object' && !Array.isArray(item)) {
-        line = item.line ?? '';
-    }
-    const s = String(line || '');
-    return s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
-}
-
-function escKey(item) {
-    // 生成用于去重的键：时间戳 + 行内容
-    if (item && typeof item === 'object' && !Array.isArray(item)) {
-        return item.t + '|' + String(item.line ?? '');
-    }
-    return String(item ?? '');
-}
-
 async function clearLogs() {
     const status = document.getElementById('logs-status');
     try {
-        await fetch('/api/logs/clear', { method: 'POST' });
-        if (logsViewerEl) {
-            logsViewerEl.dataset.inited = '';
-            logsLastTs = null;
-            logsLastKey = null;
-            if (!logsStatusEl) logsStatusEl = status;
-            _setLogsEmptyPlaceholder();
-        } else {
-            logsLastTs = null;
-            logsLastKey = null;
-        }
+        const response = await fetch('/api/logs/clear', { method: 'POST' });
+        if (!response.ok || !(await response.json()).success) throw new Error('Clear logs failed');
+        logsGeneration++;
+        logsLastTs = null;
+        logsAtLastTs.clear();
+        logsChars = logsLines = 0;
+        logsTruncated = false;
+        const viewer = document.getElementById('logs-viewer');
+        if (viewer) viewer.textContent = '暂无日志';
         if (status) { status.style.color = 'var(--success)'; status.textContent = '已清空'; }
     } catch (err) {
         if (status) { status.style.color = 'var(--danger)'; status.textContent = '清空失败'; }
@@ -5375,12 +5517,3 @@ async function analyzeLogs() {
         setTimeout(() => expandLLMSettingsPanel([target]), 60);
     }
 }
-
-document.addEventListener('DOMContentLoaded', () => {
-    setTimeout(() => {
-        refreshLogs();
-    }, 1200);
-    setInterval(() => {
-        refreshLogs();
-    }, 2000);
-});

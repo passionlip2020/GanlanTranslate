@@ -470,6 +470,7 @@ body[data-display="vr"] .desktop-only { display: none !important; }
    6. 日志 / 本地 ASR 状态
    ========================================================================== */
 .logs-viewer {
+  overflow-anchor: none;
   font-family: var(--font-mono);
   color: var(--console-ink);
   user-select: text;
@@ -623,11 +624,6 @@ body[data-display="vr"] .desktop-only { display: none !important; }
 @keyframes gl-fade { from { opacity: 0; } to { opacity: 1; } }
 @keyframes gl-float { 0%, 100% { transform: none; } 50% { transform: translateY(-4px); } }
 @keyframes gl-settle { from { transform: scale(1.08); } to { transform: scale(1); } }
-@keyframes gl-pulse {
-  0% { box-shadow: 0 0 0 0 rgb(var(--green-400-rgb) / 0.55); }
-  70% { box-shadow: 0 0 0 7px rgb(var(--green-400-rgb) / 0); }
-  100% { box-shadow: 0 0 0 0 rgb(var(--green-400-rgb) / 0); }
-}
 
 @media (prefers-reduced-motion: no-preference) {
   /* 打开时：背景慢慢推近，标题、说明、服务卡依次浮上来 */
@@ -655,11 +651,6 @@ body[data-display="vr"] .desktop-only { display: none !important; }
 
   /* 展开折叠卡片：内容淡入 */
   .collapsible-content:not(.collapsed) { animation: gl-fade 0.25s ease backwards; }
-
-  /* 运行中的状态点有呼吸光圈 */
-  .status-dot.running,
-  .mode-row[data-state="running"] .mode-dot,
-  .vr-status[data-connected="true"] .vr-status-dot { animation: gl-pulse 2s ease-out infinite; }
 
   /* 卡片悬停微微浮起，按钮按下时缩一下 */
   #advanced-view section[id] { transition: box-shadow 0.2s ease; }
@@ -2287,6 +2278,12 @@ html.gl-scroll-locked .desktop-header .window-chrome { right: auto; }
 .group-icon { width: 21px; height: 21px; color: var(--green-600); }
 .home-row { gap: 12px; min-height: 46px; border-top: 1px solid var(--line); color: var(--ink-mid); font-size: 12px; }
 .home-row label { gap: 9px; flex: 1; color: var(--ink); font-size: 14px; font-weight: 550; cursor: pointer; }
+.home-row .vr-status { flex: 0 1 auto; min-width: 32px; }
+.home-row[data-mode="self"] { gap: 6px; }
+#home-target-self { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+#home-toggle-reverse-translation { flex: none; padding: 2px 5px; white-space: nowrap; font-size: 11px; }
+#home-toggle-reverse-translation[aria-pressed="true"] { color: var(--green-600); background: var(--green-50); }
+#home-reset-vr-overlay { flex: none; white-space: nowrap; }
 .pill-switch {
   appearance: none; position: relative; flex: none; width: 36px; height: 21px;
   border: 1px solid var(--line-strong); border-radius: 20px; background: var(--surface-hover); cursor: pointer;

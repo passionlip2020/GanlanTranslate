@@ -57,7 +57,7 @@ from streaming_translation import (
 from streaming_translation.pipeline import (
     _cloud_chat_configured,
     _is_primary_config_changed as _is_primary_translator_config_changed,
-    close_local_translation,
+    close_translation_apis,
 )
 from audio_capture import maintain_audio_source, close_audio_stream, audio_capture_task
 from recognition_handler import (
@@ -158,7 +158,7 @@ def reinitialize_translator_compat():
         _refresh_ipc_translator_reference(state)
         loop = state.main_loop
         if loop is not None and loop.is_running():
-            loop.create_task(osc_manager.apply_runtime_config(app_name="甘岚翻译"))
+            state.schedule_runtime_task(osc_manager.apply_runtime_config, app_name="甘岚翻译")
 
 
 def clear_translator_contexts_compat():
@@ -365,7 +365,7 @@ async def _apply_mic_gate(state, is_muted):
                         print('[ASR] 停止识别已取消（取消静音）')
                         raise
 
-                state.mute_delay_task = asyncio.create_task(delayed_stop())
+                state.mute_delay_task = state.track_runtime_task(asyncio.create_task(delayed_stop()))
             else:
                 print(f'[ASR] 检测到静音，立即{stop_word}语音识别...')
                 await stop_recognition_async(state)
@@ -402,17 +402,20 @@ async def _refresh_vrchat_mic_state(state, gate: bool, *, force=False) -> None:
         has_override = user_override is not None
 
         if detection_enabled:
+            mute_value = osc_manager.last_mute_value
             # tasklist + OSCQuery HTTP 都是阻塞调用，放到线程里
             status = await asyncio.get_running_loop().run_in_executor(
                 None,
                 lambda: _get_vrchat_mic_status(
                     user_assumed_open=user_override,
                     has_user_override=has_override,
-                    pushed_mute_self=osc_manager.last_mute_value,
+                    pushed_mute_self=mute_value,
                 ),
             )
             mic_open = status.should_translate
             detail = status.detail
+            if hasattr(status, "to_dict"):
+                state.vrchat_mic_snapshot = (user_override, mute_value, time.time(), status.to_dict())
         else:
             # 用户关闭了自动检测，按用户偏好
             mic_open = bool(user_override) if user_override is not None else True
@@ -477,7 +480,7 @@ def _make_mute_callback(state):
             logger.warning('[ASR] 主事件循环不可用，忽略静音状态变化')
             return
         try:
-            asyncio.run_coroutine_threadsafe(handle_mute_change(state, is_muted), loop)
+            loop.call_soon_threadsafe(state.schedule_runtime_task, handle_mute_change, state, is_muted)
         except Exception as e:
             logger.error('[ASR] 投递静音状态变化失败: %s', e)
     return handle_mute_change_sync
@@ -495,36 +498,6 @@ def signal_handler(sig, frame):
 
 
 # ============ 主入口 ============
-
-async def _cleanup_on_startup_failure(state, osc_mgr):
-    """启动早期失败时释放已分配的资源（executor / OSC）。"""
-    try:
-        osc_mgr.clear_mute_callback()
-        osc_mgr.reset_runtime_state()
-    except Exception:
-        pass
-    try:
-        if not getattr(osc_mgr, '_running', False):
-            pass
-        else:
-            await osc_mgr.stop_server()
-    except Exception:
-        pass
-    try:
-        loop = asyncio.get_event_loop()
-        await loop.run_in_executor(None, state.audio_executor.shutdown, True)
-    except Exception:
-        pass
-    try:
-        await asyncio.get_event_loop().run_in_executor(None, state.asr_send_executor.shutdown, True)
-    except Exception:
-        pass
-    try:
-        state.executor.shutdown(wait=False)
-    except Exception:
-        pass
-    print('[启动失败] 已释放资源，服务停止。')
-
 
 # ============ 两个模式：自我 / 他人 ============
 # 服务（main）只负责公共部分：翻译器、OSC、IPC、字幕同步。
@@ -734,12 +707,9 @@ async def _self_mode_run(state) -> None:
         if state.recognition_callback is not None:
             state.recognition_callback.close_outputs()
         for task in (capture_task, poll_task):
-            task.cancel()
-        for task in (capture_task, poll_task):
-            try:
-                await asyncio.wait_for(task, timeout=2.0)
-            except (asyncio.TimeoutError, asyncio.CancelledError, Exception):
-                pass
+            if not task.done() and not task.cancelling():
+                task.cancel()
+        await asyncio.gather(capture_task, poll_task, return_exceptions=True)
         await _teardown_self_mode(state)
 
 
@@ -748,8 +718,10 @@ async def _teardown_self_mode(state) -> None:
     if state.recognition_callback is not None:
         state.recognition_callback.close_outputs()
     osc_manager.clear_mute_callback()
-    if state.mute_delay_task and not state.mute_delay_task.done():
-        state.mute_delay_task.cancel()
+    mute_task = state.mute_delay_task
+    _cancel_mute_delay(state)
+    if mute_task is not None:
+        await asyncio.gather(mute_task, return_exceptions=True)
     loop = asyncio.get_running_loop()
     if state.recognition_active:
         try:
@@ -774,7 +746,7 @@ async def _teardown_self_mode(state) -> None:
         except Exception:
             pass
         try:
-            await loop.run_in_executor(state.executor, state.recognition_instance.stop)
+            await loop.run_in_executor(state.asr_send_executor, state.recognition_instance.stop)
         except Exception:
             pass
     state.recognition_instance = None
@@ -879,6 +851,12 @@ async def _start_modes(state, modes) -> dict:
             continue
         if not getattr(state, f'{mode}_enabled') or state.stop_event.is_set():
             continue
+        existing = state.mode_tasks.get(mode)
+        if existing is not None and not existing.done() and existing.cancelling():
+            setattr(state, f'{mode}_enabled', False)
+            state.mode_status[mode] = 'stopping'
+            results[mode] = (False, '正在停止，请稍后再试')
+            continue
         if _mode_needs_credentials(mode):
             if state.mode_tasks.get(mode) is not None:
                 _set_lane_gate(state, mode, False)
@@ -889,7 +867,6 @@ async def _start_modes(state, modes) -> dict:
             state.mode_status[mode] = 'standby: 待配置 API'
             results[mode] = (True, '待配置 API')
             continue
-        existing = state.mode_tasks.get(mode)
         binding_changed = _mode_asr_binding_changed(state, mode)
         if not binding_changed and existing is not None and not existing.done() and state.mode_status[mode] == 'running' and (
             mode != 'self' or state.recognition_active
@@ -950,8 +927,9 @@ async def stop_modes(state, modes) -> dict:
         return await _stop_modes(state, modes)
 
 
-async def _stop_modes(state, modes) -> dict:
+async def _stop_modes(state, modes, *, timeout=8.0) -> dict:
     results = {}
+    stopping = {}
     for mode in modes:
         task = state.mode_tasks.get(mode)
         if task is None or task.done():
@@ -961,12 +939,18 @@ async def _stop_modes(state, modes) -> dict:
         state.mode_status[mode] = 'stopping'
         if mode == 'self' and state.recognition_callback is not None:
             state.recognition_callback.close_outputs()
-        task.cancel()
-        try:
-            await asyncio.wait_for(asyncio.shield(task), timeout=8.0)
-        except (asyncio.CancelledError, asyncio.TimeoutError, Exception):
-            pass
-        results[mode] = (True, '已停止')
+        if not task.cancelling():
+            task.cancel()
+        stopping[mode] = task
+    if stopping:
+        done, _ = await asyncio.wait(stopping.values(), timeout=timeout)
+        for mode, task in stopping.items():
+            if task not in done:
+                results[mode] = (False, '正在停止，请稍后再试')
+            elif not task.cancelled() and task.exception() is not None:
+                results[mode] = (False, '停止时清理失败，请检查日志')
+            else:
+                results[mode] = (True, '已停止')
     return results
 
 
@@ -981,14 +965,21 @@ def submit_runtime_action(action, *args, timeout=60.0, **kwargs):
     loop = state.main_loop if state is not None else None
     if state is None or loop is None or not loop.is_running():
         raise RuntimeError('服务未运行')
-    return asyncio.run_coroutine_threadsafe(action(state, *args, **kwargs), loop).result(timeout=timeout)
+    async def run():
+        if not state.accepting_runtime_work:
+            raise RuntimeError('服务正在停止')
+        state.track_runtime_task(asyncio.current_task())
+        return await action(state, *args, **kwargs)
+
+    return asyncio.run_coroutine_threadsafe(run(), loop).result(timeout=timeout)
 
 
 def _set_lane_gate(state, mode, enabled):
     setattr(state, f'{mode}_enabled', enabled)
     if enabled:
         return
-    state.mode_status[mode] = 'stopped'
+    task = state.mode_tasks.get(mode)
+    state.mode_status[mode] = 'stopping' if task and task.cancelling() and not task.done() else 'stopped'
     if mode == 'self':
         _cancel_mute_delay(state)
         state.mic_sync_revision += 1
@@ -1003,11 +994,11 @@ def _set_lane_gate(state, mode, enabled):
         state.update_subtitles("", "", False)
         osc_manager.cancel_pending_typing_text()
         generation = state.audio_send_generation
-        asyncio.create_task(osc_manager.set_typing(
+        state.track_runtime_task(asyncio.create_task(osc_manager.set_typing(
             False, guard=lambda: nullcontext(
                 generation == state.audio_send_generation and not state.recognition_active
             ),
-        ))
+        )))
     else:
         if state.set_others_asr_enabled is not None:
             state.set_others_asr_enabled(False)
@@ -1145,15 +1136,10 @@ async def switch_asr_models(
 
 
 def submit_asr_switch(self_model, others_model, *, endpoint_changed=False):
-    state = get_state()
-    loop = state.main_loop if state is not None else None
-    if loop is None or not loop.is_running():
-        raise RuntimeError('语音识别服务已停止，请重试')
-    future = asyncio.run_coroutine_threadsafe(switch_asr_models(
-        state, config.resolve_asr_model(self_model), config.resolve_asr_model(others_model or self_model),
-        self_endpoint_changed=endpoint_changed, configured_models=(self_model, others_model),
-    ), loop)
-    future.result()
+    submit_runtime_action(
+        switch_asr_models, config.resolve_asr_model(self_model), config.resolve_asr_model(others_model or self_model),
+        self_endpoint_changed=endpoint_changed, configured_models=(self_model, others_model), timeout=None,
+    )
 
 
 async def main(
@@ -1170,7 +1156,10 @@ async def main(
             lifecycle_callback(lifecycle, recognition_active)
 
     # 创建并注册 AppState
+    previous_state = get_state()
     state = AppState()
+    if isinstance(previous_state, AppState) and previous_state.main_loop is None:
+        state.others_capture, previous_state.others_capture = previous_state.others_capture, None
     if initial_modes is None:
         initial_modes = tuple(mode for mode in MODES if getattr(state, f'{mode}_enabled'))
     for mode in MODES:
@@ -1187,51 +1176,51 @@ async def main(
     stop_event = state.stop_event  # 向后兼容
     emit_lifecycle('starting', False)
 
-    state.ensure_executor()
-    state.ensure_audio_executor()
-
-    # 检测并应用系统代理设置
-    system_proxies = refresh_system_proxy_env()
-    print_proxy_info(system_proxies)
-
-    # 初始化 DashScope API Key
-    init_dashscope_api_key()
-    print('Initializing ...')
-
-    state.current_asr_backend = config.resolve_asr_model(config.selected_asr_models()[0])[0]
-    state.language_detector = _create_language_detector()
-
-    ipc_client = None
-    if getattr(config, 'IPC_ENABLED', True):
-        ipc_client = IPCClient(translator=state.translator)
-        osc_manager.set_ipc_client(ipc_client)
-        asyncio.create_task(ipc_client.start())
-    else:
-        print('[IPC] IPC is disabled in config, using standalone mode')
-
-    # 启动 OSC 服务器（自我发聊天框、收 MuteSelf 都靠它）
-    print('[OSC] 启动OSC服务器...')
-    await osc_manager.start_server(app_name="甘岚翻译")
-
-    # 只在主线程中设置信号处理器
+    ipc_client = ipc_start = sync_task = None
     try:
-        signal.signal(signal.SIGINT, signal_handler)
-    except ValueError:
-        pass
+        state.ensure_executor()
+        state.ensure_audio_executor()
 
-    # ---- 字幕状态同步任务 ----
-    async def _subtitles_sync_loop():
-        """定期将 AppState.subtitles_state 同步到模块级变量。"""
+        # 检测并应用系统代理设置
+        system_proxies = refresh_system_proxy_env()
+        print_proxy_info(system_proxies)
+
+        # 初始化 DashScope API Key
+        init_dashscope_api_key()
+        print('Initializing ...')
+
+        state.current_asr_backend = config.resolve_asr_model(config.selected_asr_models()[0])[0]
+        state.language_detector = _create_language_detector()
+
+        if getattr(config, 'IPC_ENABLED', True):
+            ipc_client = IPCClient(translator=state.translator)
+            osc_manager.set_ipc_client(ipc_client)
+            ipc_start = asyncio.create_task(ipc_client.start())
+        else:
+            print('[IPC] IPC is disabled in config, using standalone mode')
+
+        # 启动 OSC 服务器（自我发聊天框、收 MuteSelf 都靠它）
+        print('[OSC] 启动OSC服务器...')
+        await osc_manager.start_server(app_name="甘岚翻译")
+
+        # 只在主线程中设置信号处理器
         try:
-            while not state.stop_event.is_set():
-                _sync_subtitles_to_module()
-                await asyncio.sleep(0.05)
-        except asyncio.CancelledError:
+            signal.signal(signal.SIGINT, signal_handler)
+        except ValueError:
             pass
 
-    sync_task = asyncio.create_task(_subtitles_sync_loop())
+        # ---- 字幕状态同步任务 ----
+        async def _subtitles_sync_loop():
+            """定期将 AppState.subtitles_state 同步到模块级变量。"""
+            try:
+                while not state.stop_event.is_set():
+                    _sync_subtitles_to_module()
+                    await asyncio.sleep(0.05)
+            except asyncio.CancelledError:
+                pass
 
-    try:
+        sync_task = asyncio.create_task(_subtitles_sync_loop())
+
         if keep_alive_when_all_stopped:
             await set_mode_toggles(state, {mode: True for mode in initial_modes if mode in MODES})
         else:
@@ -1244,39 +1233,53 @@ async def main(
         else:
             emit_lifecycle('running', state.recognition_active)
         await state.stop_event.wait()
-        emit_lifecycle('stopping', state.recognition_active)
     finally:
         emit_lifecycle('stopping', state.recognition_active)
+        state.accepting_runtime_work = False
+        state.stop_event.set()
+        osc_manager.clear_mute_callback()
         for mode in MODES:
             if getattr(state, f'{mode}_enabled'):
                 _set_lane_gate(state, mode, False)
-        if state.mode_toggle_task is not None:
-            await asyncio.gather(state.mode_toggle_task, return_exceptions=True)
-        async with state.asr_switch_lock:
-            await _stop_modes(state, list(state.mode_tasks))
-        sync_task.cancel()
-        if state.recognition_callback is not None:
-            state.recognition_callback.close_outputs()
-        # 万一还有没停干净的模式
-        for task in list(state.mode_tasks.values()):
-            task.cancel()
-        close_local_translation(state)
-        clear_translator_contexts_compat()
-        osc_manager.clear_mute_callback()
-        osc_manager.reset_runtime_state()
-        if ipc_client is not None:
-            await ipc_client.stop()
-        osc_manager.clear_ipc_client()
+        if sync_task is not None:
+            sync_task.cancel()
+            await asyncio.gather(sync_task, return_exceptions=True)
+        if ipc_start is not None:
+            ipc_start.cancel()
+            await asyncio.gather(ipc_start, return_exceptions=True)
 
-        loop = asyncio.get_event_loop()
-        if not keep_oscquery_alive:
-            await osc_manager.stop_server()
-
-        await loop.run_in_executor(None, state.audio_executor.shutdown, True)
-        await loop.run_in_executor(None, state.asr_send_executor.shutdown, True)
-        await loop.run_in_executor(None, state.others_asr_executor.shutdown, True)
-        await loop.run_in_executor(None, state.executor.shutdown, False)
-        emit_lifecycle('stopped', False)
+        try:
+            await state.drain_runtime_tasks()
+            if state.mode_toggle_task is not None:
+                await asyncio.gather(state.mode_toggle_task, return_exceptions=True)
+            async with state.asr_switch_lock:
+                await _stop_modes(state, list(state.mode_tasks), timeout=None)
+            await state.drain_runtime_tasks()
+            if state.recognition_instance is not None:
+                await _teardown_self_mode(state)
+            if state.others_capture is not None:
+                await asyncio.to_thread(state.others_capture.stop)
+                state.others_capture = None
+        finally:
+            try:
+                if ipc_client is not None:
+                    await ipc_client.stop()
+            finally:
+                osc_manager.clear_ipc_client()
+                osc_manager.reset_runtime_state()
+                try:
+                    if not keep_oscquery_alive:
+                        await osc_manager.stop_server()
+                        from vrchat_detector import close_detector
+                        await asyncio.to_thread(close_detector)
+                finally:
+                    executors = (state.audio_executor, state.asr_send_executor, state.others_asr_executor, state.executor)
+                    await asyncio.gather(*(asyncio.to_thread(executor.shutdown, wait=True) for executor in executors))
+                    await asyncio.to_thread(close_translation_apis, state)
+                    clear_translator_contexts_compat()
+                    state.main_loop = None
+                    stop_event = None
+                    emit_lifecycle('stopped', False)
 
 
 # main function

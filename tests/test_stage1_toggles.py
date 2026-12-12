@@ -372,8 +372,11 @@ def test_qwen_standby_closes_current_and_finishing_websockets():
 
     recognizer = QwenSpeechRecognizer(callback=Mock(), enable_turn_detection=False)
     active, finishing = Mock(), Mock()
+    finishing_adapter = recognizer._create_adapter()
+    finishing_adapter.attach_conversation(finishing)
+    timer, finished = Mock(), Event()
+    recognizer._closing_conversations[finishing_adapter] = finishing, timer, finished
     recognizer._conversation = active
-    recognizer._closing_conversations[Mock()] = finishing
     recognizer._should_run = True
 
     suspend_recognizer_for_standby(MonoAudioSpeechRecognizer(recognizer), 'qwen')
@@ -381,7 +384,9 @@ def test_qwen_standby_closes_current_and_finishing_websockets():
     active.close.assert_called_once()
     finishing.close.assert_called_once()
     active.commit.assert_not_called()
-    active.end_session.assert_not_called()
+    active.end_session_async.assert_not_called()
+    timer.cancel.assert_called_once()
+    assert finished.is_set()
     assert recognizer._conversation is None and not recognizer._should_run
 
 
