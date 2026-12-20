@@ -278,3 +278,28 @@ def test_view_page_is_destroyed_before_profile(window, qapp, monkeypatch):
     qapp.processEvents()
     qapp.processEvents()
     assert order == ["page", "profile", "quit"]
+
+
+def test_configure_qt_render_env_defaults_to_software_on_windows():
+    import qt_ui
+
+    env = {"QTWEBENGINE_CHROMIUM_FLAGS": "--disable-background-networking --disable-gpu"}
+    assert qt_ui.configure_qt_render_env(env, platform="win32") is True
+    assert env["QT_QUICK_BACKEND"] == "software"
+    assert env["QSG_RHI_BACKEND"] == "software"
+    assert env["QTWEBENGINE_CHROMIUM_FLAGS"].split() == [
+        "--disable-background-networking",
+        "--disable-gpu",
+        "--disable-gpu-compositing",
+    ]
+
+    opt_in = {"GANLAN_ENABLE_GPU": "1"}
+    assert qt_ui.configure_qt_render_env(opt_in, platform="win32") is False
+    assert "QT_QUICK_BACKEND" not in opt_in
+    assert "QSG_RHI_BACKEND" not in opt_in
+    assert "QTWEBENGINE_CHROMIUM_FLAGS" not in opt_in
+
+    forced_off = {"GANLAN_ENABLE_GPU": "1", "GANLAN_DISABLE_GPU": "1"}
+    assert qt_ui.configure_qt_render_env(forced_off, platform="linux") is True
+    assert forced_off["QT_QUICK_BACKEND"] == "software"
+    assert "--disable-gpu-compositing" in forced_off["QTWEBENGINE_CHROMIUM_FLAGS"].split()

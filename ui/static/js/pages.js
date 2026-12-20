@@ -508,6 +508,7 @@
     window.openUninstaller = openUninstaller;
     window.copyDevEmail = copyDevEmail;
     window.exportLogsFile = exportLogsFile;
+    window.ganlanHasWordDrafts = () => hotDirtyLangs().length > 0 || termsDirtyLangs().length > 0;
 
     if (document.readyState === 'loading') {
         document.addEventListener('DOMContentLoaded', init);

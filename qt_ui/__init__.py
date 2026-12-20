@@ -5,6 +5,34 @@ import os
 import sys
 from typing import Callable, Optional
 
+
+def configure_qt_render_env(env=None, *, platform: Optional[str] = None) -> bool:
+    """Default desktop QtWebEngine to software rendering on Windows.
+
+    Prevents in-process D3D11/ANGLE GPU memory leaks and permanent black-screen
+    lockups after display driver resets (e.g. nvlddmkm TDR). Set
+    GANLAN_ENABLE_GPU=1 to opt back into hardware GPU acceleration.
+    """
+    target = os.environ if env is None else env
+    plat = sys.platform if platform is None else platform
+    use_software = (
+        target.get("GANLAN_DISABLE_GPU") == "1"
+        or (plat == "win32" and target.get("GANLAN_ENABLE_GPU") != "1")
+    )
+    if not use_software:
+        return False
+    target.setdefault("QT_QUICK_BACKEND", "software")
+    target.setdefault("QSG_RHI_BACKEND", "software")
+    flags = target.get("QTWEBENGINE_CHROMIUM_FLAGS", "").split()
+    for flag in ("--disable-gpu", "--disable-gpu-compositing"):
+        if flag not in flags:
+            flags.append(flag)
+    target["QTWEBENGINE_CHROMIUM_FLAGS"] = " ".join(flags)
+    return True
+
+
+configure_qt_render_env()
+
 from PySide6.QtCore import QObject, Qt, QTimer, Signal
 from PySide6.QtWidgets import QApplication
 
@@ -141,10 +169,7 @@ def run_qt_app(
     global _app, _window, _bridge, _snip_manager
 
     os.environ.setdefault("QT_ENABLE_HIGHDPI_SCALING", "1")
-    if os.environ.get("GANLAN_DISABLE_GPU") == "1":
-        flags = os.environ.get("QTWEBENGINE_CHROMIUM_FLAGS", "")
-        if "--disable-gpu" not in flags.split():
-            os.environ["QTWEBENGINE_CHROMIUM_FLAGS"] = f"{flags} --disable-gpu".strip()
+    configure_qt_render_env()
 
     _app = QApplication.instance() or QApplication(sys.argv)
     # 这两个名字决定 QtWebEngine 的存储目录：%APPDATA%\GanlanTranslate\甘岚翻译\QtWebEngine\<profile>

@@ -201,6 +201,7 @@ async function run() {
         const tasks = [...autosaves.values()];
         autosaves.clear();
         for (const fn of tasks) await fn();
+        assert.equal(browser.ganlanHasPendingWork(), false, 'completed autosave must clear pending flag');
     };
     const change = (id, value, type = 'change') => {
         const input = elements.get(id);
@@ -662,7 +663,7 @@ async function testVisiblePolling(browser, elements, mode) {
     await advance();
     assert.match(elements.get('others-status-text').textContent, /capturing · PID 42/);
     assert.equal(elements.get('mic-level-bar-fill').style.width, '50%');
-    assert.equal(timers.size, endpoints.length + Number(qt), 'one periodic timeout per job');
+    assert.equal(timers.size, endpoints.length, 'one periodic timeout per job without 1s drag timer');
     assert.equal(Array.from(timers.values()).some(timer => timer.at === clock + 180), true);
     windowShown(false);
     documentHidden(true);
@@ -673,9 +674,37 @@ async function testVisiblePolling(browser, elements, mode) {
         browser.document.dispatchEvent({ type: 'freeze' });
         vm.runInContext('mainStartupComplete = true', browser);
         browser.document.dispatchEvent({ type: 'freeze' });
-        browser.document.dispatchEvent({ type: 'input', isTrusted: true });
+        // Ordinary clicks or completed auto-saves must not permanently block Discard.
+        browser.document.dispatchEvent({ type: 'click', isTrusted: true, target: { closest: () => null } });
         browser.document.dispatchEvent({ type: 'freeze' });
-        assert.deepEqual(freezeReports, [[7, false, true], [7, false, false], [7, true, false]]);
+        // Active IME composition blocks Discard until compositionend.
+        browser.document.dispatchEvent({ type: 'compositionstart', isTrusted: true });
+        browser.document.dispatchEvent({ type: 'freeze' });
+        browser.document.dispatchEvent({ type: 'compositionend', isTrusted: true });
+        browser.document.dispatchEvent({ type: 'freeze' });
+        // Unsaved hot-words/terms drafts or open modal dialogs block Discard while present.
+        browser.ganlanHasWordDrafts = () => true;
+        browser.document.dispatchEvent({ type: 'freeze' });
+        browser.ganlanHasWordDrafts = () => false;
+        const originalQuery = browser.document.querySelector;
+        browser.document.querySelector = (sel) => (sel === '.gl-dialog' ? {} : originalQuery(sel));
+        browser.document.dispatchEvent({ type: 'freeze' });
+        browser.document.querySelector = originalQuery;
+        browser.ganlanHasPersonalizePending = () => true;
+        browser.document.dispatchEvent({ type: 'freeze' });
+        browser.ganlanHasPersonalizePending = () => false;
+        browser.document.dispatchEvent({ type: 'freeze' });
+        assert.deepEqual(freezeReports, [
+            [7, false, true],
+            [7, false, false],
+            [7, false, false],
+            [7, true, false],
+            [7, false, false],
+            [7, true, false],
+            [7, true, false],
+            [7, false, true],
+            [7, false, false],
+        ]);
     }
 
     const viewer = elements.get('logs-viewer');

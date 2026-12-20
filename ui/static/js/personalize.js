@@ -892,6 +892,8 @@
         } catch (e) { /* ignore */ }
     });
 
+    window.ganlanHasPersonalizePending = () => saveTimer !== null;
+
     window.GanlanPersonalize = {
         getSettings: () => clone(settings),
         openPicker,

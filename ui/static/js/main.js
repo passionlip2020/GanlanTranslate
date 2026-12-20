@@ -80,10 +80,11 @@ const homePolls = {};
 
 // 自动保存定时器
 let autoSaveTimer = null;
+let autoSaveInFlight = 0;
 
 let configPostQueue = Promise.resolve();
 let mainStartupComplete = false;
-window.ganlanHasPendingWork = () => !mainStartupComplete || autoSaveTimer !== null
+window.ganlanHasPendingWork = () => !mainStartupComplete || autoSaveTimer !== null || autoSaveInFlight > 0
     || Object.keys(pendingAsrChoices).length > 0 || spatialProviderPending !== null;
 
 // 配置键名
@@ -423,7 +424,10 @@ async function onAsrModelChange(lane, readyPayload, signal) {
     const t = window.i18n ? window.i18n.t : (key) => key;
     const choice = select.value;
     const desiredModel = chosenAsrModel(lane);
-    if (autoSaveTimer) clearTimeout(autoSaveTimer);
+    if (autoSaveTimer) {
+        clearTimeout(autoSaveTimer);
+        autoSaveTimer = null;
+    }
     delete pendingAsrChoices[lane];
     delete asrSwitchErrors[lane];
     asrModelUpdating = true;
@@ -3030,43 +3034,50 @@ function onSettingChange(changedElement = null, { applySelfConfirm = false, appl
     // 清除之前的定时器
     if (autoSaveTimer) {
         clearTimeout(autoSaveTimer);
+        autoSaveTimer = null;
     }
 
     // 200ms后自动保存（更快响应，静默保存）
     autoSaveTimer = setTimeout(async () => {
-        const saveSucceeded = await saveConfig(true, applySelfConfirm, undefined, reverseSetting);
-        if (!saveSucceeded) {
-            if (lastAsrSaveError) {
-                for (const lane of Object.keys(ASR_MODEL_SELECTORS)) {
-                    if (!pendingAsrChoices[lane]) asrSelect(lane).value = savedAsrChoices[lane];
+        autoSaveTimer = null;
+        autoSaveInFlight++;
+        try {
+            const saveSucceeded = await saveConfig(true, applySelfConfirm, undefined, reverseSetting);
+            if (!saveSucceeded) {
+                if (lastAsrSaveError) {
+                    for (const lane of Object.keys(ASR_MODEL_SELECTORS)) {
+                        if (!pendingAsrChoices[lane]) asrSelect(lane).value = savedAsrChoices[lane];
+                    }
+                    renderLocalAsrStatus();
                 }
-                renderLocalAsrStatus();
+                return;
             }
-            return;
-        }
-        saveConfigToLocalStorage();
+            saveConfigToLocalStorage();
 
-        // 如果服务正在运行，仅在必要时（如 ASR 后端等）重启；否则只保存并通知后端热加载配置
-        const statusResponse = await fetch(`${API_BASE}/status`);
-        const status = await statusResponse.json();
-        if (status.running) {
-            try {
-                // 优先使用传入的变更元素；否则退回到当前活动元素
-                const el = changedElement || document.activeElement;
+            // 如果服务正在运行，仅在必要时（如 ASR 后端等）重启；否则只保存并通知后端热加载配置
+            const statusResponse = await fetch(`${API_BASE}/status`);
+            const status = await statusResponse.json();
+            if (status.running) {
+                try {
+                    // 优先使用传入的变更元素；否则退回到当前活动元素
+                    const el = changedElement || document.activeElement;
 
-                // 检查元素是否有 data-restart-required 属性
-                const needRestart = el && el.getAttribute('data-restart-required') === 'true';
+                    // 检查元素是否有 data-restart-required 属性
+                    const needRestart = el && el.getAttribute('data-restart-required') === 'true';
 
-                if (needRestart) {
-                    // 仅在确实修改了需要重启的项时重启服务
-                    await restartService();
-                } else {
-                    // 不需要重启：后端（同进程）会收到配置变更并在下一次翻译时热加载
-                    console.log('配置已保存；无需重启服务，已通知后端热加载。');
+                    if (needRestart) {
+                        // 仅在确实修改了需要重启的项时重启服务
+                        await restartService();
+                    } else {
+                        // 不需要重启：后端（同进程）会收到配置变更并在下一次翻译时热加载
+                        console.log('配置已保存；无需重启服务，已通知后端热加载。');
+                    }
+                } catch (e) {
+                    console.error('处理自动重启逻辑失败:', e);
                 }
-            } catch (e) {
-                console.error('处理自动重启逻辑失败:', e);
             }
+        } finally {
+            autoSaveInFlight--;
         }
     }, 200);
 }

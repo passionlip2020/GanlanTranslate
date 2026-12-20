@@ -429,7 +429,10 @@ def _self_check():
             asyncio.run(check_confirmation(port, udp))
         print(f"Self-confirm HTTP/OSC passed on isolated loopback port {port}: draft, edit, 409, confirm, clear")
 
-    os.environ.setdefault("QTWEBENGINE_CHROMIUM_FLAGS", "--disable-background-networking")
+    flags = os.environ.get("QTWEBENGINE_CHROMIUM_FLAGS", "").split()
+    if "--disable-background-networking" not in flags:
+        flags.append("--disable-background-networking")
+    os.environ["QTWEBENGINE_CHROMIUM_FLAGS"] = " ".join(flags)
     qt = QApplication([sys.argv[0]])
     profile = QWebEngineProfile()
     page = QWebEnginePage(profile)

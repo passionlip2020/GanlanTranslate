@@ -26,25 +26,16 @@
     let maximized = false;
     let lastReport = '';
     let frame = null;
-    let scan = null;
     let active = false;
     let latestState = null;
     const visibility = window.ganlanPageVisibility;
 
-    // Keep edited or action-bearing sessions frozen. Some editors and dialogs only
-    // hold their state in the DOM, even after a related network request has settled.
-    let mayHaveDraft = false;
+    // Only keep the hidden page from discarding while an unsaved draft, modal dialog,
+    // IME composition, or write request is genuinely active.
+    let composing = false;
     let pendingWrites = 0;
-    function protectDraft(event) {
-        if (event.isTrusted) mayHaveDraft = true;
-    }
-    for (const type of ['input', 'change', 'submit', 'compositionstart', 'drop']) {
-        document.addEventListener(type, protectDraft, true);
-    }
-    document.addEventListener('click', event => {
-        const control = event.target.closest?.('button, [role="button"], [onclick]');
-        if (control && !control.closest('.window-chrome, #app-page-nav')) protectDraft(event);
-    }, true);
+    document.addEventListener('compositionstart', () => { composing = true; }, true);
+    document.addEventListener('compositionend', () => { composing = false; }, true);
 
     const fetchPage = window.fetch;
     window.fetch = async (resource, options) => {
@@ -57,10 +48,20 @@
             pendingWrites--;
         }
     };
+
+    function hasUnsavedDraft() {
+        if (composing) return true;
+        if (typeof document.querySelector === 'function' && document.querySelector('.gl-dialog')) return true;
+        if (window.ganlanHasWordDrafts?.() === true) return true;
+        return false;
+    }
+
     document.addEventListener('freeze', () => {
         if (bridge && Number.isInteger(latestState?.hideToken)) {
-            bridge.reportFreezeReadiness(latestState.hideToken, mayHaveDraft,
-                pendingWrites > 0 || window.ganlanHasPendingWork?.() !== false);
+            const hasPending = pendingWrites > 0
+                || window.ganlanHasPendingWork?.() !== false
+                || window.ganlanHasPersonalizePending?.() === true;
+            bridge.reportFreezeReadiness(latestState.hideToken, hasUnsavedDraft(), hasPending);
         }
     });
 
@@ -136,12 +137,10 @@
         if (active && frame === null) frame = window.requestAnimationFrame(report);
     }
 
-    function scanDragRegion() {
-        scan = null;
+    function refreshChromeAndDrag() {
         if (!active) return;
         refreshLabels();
         scheduleReport();
-        scan = window.setTimeout(scanDragRegion, 1000);
     }
 
     function syncVisibility(visible) {
@@ -149,11 +148,10 @@
         active = visible;
         if (active) {
             lastReport = '';
-            scanDragRegion();
+            refreshChromeAndDrag();
         } else {
-            window.clearTimeout(scan);
             if (frame !== null) window.cancelAnimationFrame(frame);
-            scan = frame = null;
+            frame = null;
         }
     }
 
@@ -169,12 +167,22 @@
         buttons.appendChild(maximizeButton);
         buttons.appendChild(button('close'));
         chrome.appendChild(buttons);
-        document.querySelector('.desktop-header').appendChild(chrome);
+        const header = document.querySelector('.desktop-header');
+        header.appendChild(chrome);
         refreshLabels();
 
         window.addEventListener('scroll', scheduleReport, { passive: true });
         window.addEventListener('resize', scheduleReport);
         document.addEventListener('ganlan:page', scheduleReport);
+        document.addEventListener('i18n:languageChanged', refreshChromeAndDrag);
+        if (typeof MutationObserver === 'function') {
+            const observer = new MutationObserver((records) => {
+                if (records.some((r) => r.target !== chrome)) scheduleReport();
+            });
+            observer.observe(header, {
+                childList: true, subtree: true, attributes: true, attributeFilter: ['hidden', 'style'],
+            });
+        }
         visibility.subscribe(syncVisibility);
     }
 
